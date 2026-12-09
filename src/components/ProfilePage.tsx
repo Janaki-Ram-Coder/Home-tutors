@@ -79,7 +79,7 @@ import {
   subscribeToReceivedFees
 } from '../services/feePaymentService';
 import { PayTutorFeeModal } from './PayTutorFeeModal';
-import { doc, onSnapshot, collection, query } from 'firebase/firestore';
+import { doc, onSnapshot, collection, query, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 
 interface ProfilePageProps {
@@ -477,63 +477,108 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     return () => unsubscribe();
   }, [user?.uid, isTeacher, isEditModalOpen]);
 
-  // Live Firestore listener for trial bookings and demo requests
+  // Live Firestore listener for trial bookings and demo requests (scoped by UID for strict security rules)
   const [liveBookings, setLiveBookings] = useState<any[]>([]);
   useEffect(() => {
     if (!user?.uid) return;
     const bookingsCol = collection(db, 'demo_bookings');
-    const q = query(bookingsCol);
+    const byId = new Map<string, any>();
+    const emit = () => setLiveBookings(Array.from(byId.values()));
+
+    if (isTeacher) {
+      const unsubAssigned = onSnapshot(
+        query(bookingsCol, where('assignedTeacherId', '==', user.uid)),
+        (snapshot) => {
+          snapshot.forEach((d) => byId.set(d.id, { id: d.id, ...d.data() }));
+          emit();
+        },
+        (err) => console.warn('[ProfilePage] Demo bookings assigned listener notice:', err)
+      );
+      const unsubTeacher = onSnapshot(
+        query(bookingsCol, where('teacherId', '==', user.uid)),
+        (snapshot) => {
+          snapshot.forEach((d) => byId.set(d.id, { id: d.id, ...d.data() }));
+          emit();
+        },
+        (err) => console.warn('[ProfilePage] Demo bookings teacher listener notice:', err)
+      );
+      return () => {
+        unsubAssigned();
+        unsubTeacher();
+      };
+    }
+
+    const q = query(bookingsCol, where('userId', '==', user.uid));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const matching: any[] = [];
       snapshot.forEach((d) => {
-        const b = d.data();
-        if (isTeacher) {
-          if (b.teacherId === user.uid || b.assignedTeacherId === user.uid) {
-            matching.push({ id: d.id, ...b });
-          }
-        } else {
-          if (b.userId === user.uid || (user.email && b.email?.toLowerCase() === user.email.toLowerCase()) || (user.phone && b.phone === user.phone)) {
-            matching.push({ id: d.id, ...b });
-          }
-        }
+        matching.push({ id: d.id, ...d.data() });
       });
       setLiveBookings(matching);
     }, (err) => {
       console.warn('[ProfilePage] Demo bookings listener notice:', err);
     });
     return () => unsubscribe();
-  }, [user?.uid, isTeacher, user?.email, user?.phone]);
+  }, [user?.uid, isTeacher]);
 
-  // Live Firestore listener for Home Tutor bookings ('tutor_bookings' collection)
+  // Live Firestore listener for Home Tutor bookings ('tutor_bookings' collection, scoped by UID)
   const [liveHomeTutorBookings, setLiveHomeTutorBookings] = useState<any[]>([]);
   useEffect(() => {
     if (!user?.uid) return;
     const tutorBookingsCol = collection(db, 'tutor_bookings');
-    const unsubscribe = onSnapshot(tutorBookingsCol, (snapshot) => {
-      const matching: any[] = [];
-      snapshot.forEach((d) => {
-        const b: any = { id: d.id, ...d.data() };
-        if (isTeacher) {
-          if (b.assignedTutorId === user.uid || b.requestedTutorId === user.uid) {
-            matching.push(b);
-          }
-        } else {
-          if (
-            b.parentUid === user.uid ||
-            (user.email && b.parentEmail?.toLowerCase() === user.email.toLowerCase()) ||
-            (user.phone && b.parentPhone === user.phone)
-          ) {
-            matching.push(b);
-          }
-        }
-      });
-      matching.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-      setLiveHomeTutorBookings(matching);
-    }, (err) => {
-      console.warn('[ProfilePage] tutor_bookings listener notice:', err);
-    });
+
+    if (isTeacher) {
+      let assignedDocs: any[] = [];
+      let requestedDocs: any[] = [];
+      const emit = () => {
+        const merged = new Map<string, any>();
+        [...requestedDocs, ...assignedDocs].forEach((b) => {
+          if (b?.id) merged.set(b.id, b);
+        });
+        const sorted = Array.from(merged.values()).sort(
+          (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+        );
+        setLiveHomeTutorBookings(sorted);
+      };
+
+      const unsubAssigned = onSnapshot(
+        query(tutorBookingsCol, where('assignedTutorId', '==', user.uid)),
+        (snapshot) => {
+          assignedDocs = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          emit();
+        },
+        (err) => console.warn('[ProfilePage] tutor_bookings assigned listener notice:', err)
+      );
+      const unsubRequested = onSnapshot(
+        query(tutorBookingsCol, where('requestedTutorId', '==', user.uid)),
+        (snapshot) => {
+          requestedDocs = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+          emit();
+        },
+        (err) => console.warn('[ProfilePage] tutor_bookings requested listener notice:', err)
+      );
+      return () => {
+        unsubAssigned();
+        unsubRequested();
+      };
+    }
+
+    const unsubscribe = onSnapshot(
+      query(tutorBookingsCol, where('parentUid', '==', user.uid)),
+      (snapshot) => {
+        const matching: any[] = [];
+        snapshot.forEach((d) => {
+          matching.push({ id: d.id, ...d.data() });
+        });
+        matching.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setLiveHomeTutorBookings(matching);
+      },
+      (err) => {
+        console.warn('[ProfilePage] tutor_bookings listener notice:', err);
+      }
+    );
     return () => unsubscribe();
-  }, [user?.uid, isTeacher, user?.email, user?.phone]);
+  }, [user?.uid, isTeacher]);
 
   // Real-time listener for Tutor Withdrawal Requests
   useEffect(() => {
@@ -544,24 +589,18 @@ export const ProfilePage: React.FC<ProfilePageProps> = ({
     return () => unsub();
   }, [user?.uid, isTeacher, user?.email]);
 
-  // Real-time listener for Fee Payments ('received_fees' collection) for both Parents and Tutors
+  // Real-time listener for Fee Payments ('received_fees' collection) scoped to current Parent or Tutor
   useEffect(() => {
     if (!user?.uid) return;
+    const scopeFilter = isTeacher ? { tutorId: user.uid } : { parentUid: user.uid };
     const unsub = subscribeToReceivedFees((records) => {
       setAllReceivedFeeRecords(records);
       if (!isTeacher) {
-        // Find records matching current parent uid, email, or phone
-        const matching = records.filter(
-          (r) =>
-            r.parentUid === user.uid ||
-            (user.email && r.parentEmail && r.parentEmail.toLowerCase() === user.email.toLowerCase()) ||
-            (user.phone && r.parentPhone === user.phone)
-        );
-        setParentFeeRecords(matching);
+        setParentFeeRecords(records);
       }
-    });
+    }, scopeFilter);
     return () => unsub();
-  }, [user?.uid, isTeacher, user?.email, user?.phone]);
+  }, [user?.uid, isTeacher]);
 
   // Section-based completion & verification calculation
   // 1. Personal Info

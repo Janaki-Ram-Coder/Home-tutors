@@ -26,7 +26,16 @@ import {
   serverTimestamp,
   arrayUnion
 } from "firebase/firestore";
-import { auth, db, FIRESTORE_DATABASE_ID, verifyFirestoreConnection, firebaseConfig, isFirebaseConfigured, fetchFirestoreCollectionRest } from "../lib/firebase";
+import {
+  auth,
+  db,
+  FIRESTORE_DATABASE_ID,
+  verifyFirestoreConnection,
+  firebaseConfig,
+  isFirebaseConfigured,
+  fetchFirestoreCollectionRest,
+  getFirebaseAuthHeaders
+} from "../lib/firebase";
 import { Tutor, TutorReview, TutorFeeStructure } from "../data/tutorsData";
 import { AdminSuccessStory, AdminActivityLog } from "../types";
 
@@ -922,38 +931,90 @@ export async function registerTeacherInFirebase(data: TeacherRegistrationData): 
 export async function updateTeacherProfileInFirestore(uid: string, profileData: any): Promise<void> {
   const teacherRef = doc(db, "teachers", uid);
 
+  // Defensive guardrail: convert any remaining large inline data:image/... strings into short hosted URLs
+  // so teachers/{uid} can never exceed Cloud Firestore's 1,048,576-byte document limit.
+  const sanitizedData: any = {
+    ...profileData,
+    educationDetails: profileData?.educationDetails
+      ? {
+          ...profileData.educationDetails,
+          tenth: profileData.educationDetails.tenth ? { ...profileData.educationDetails.tenth } : undefined,
+          twelfth: profileData.educationDetails.twelfth ? { ...profileData.educationDetails.twelfth } : undefined,
+          degree: profileData.educationDetails.degree ? { ...profileData.educationDetails.degree } : undefined
+        }
+      : undefined
+  };
+
+  const offloadIfInline = async (val: unknown, label: string): Promise<string> => {
+    if (typeof val !== 'string') return '';
+    const trimmed = val.trim();
+    if (!trimmed.startsWith('data:image/')) return trimmed;
+    const { uploadDataUrlToImgBB } = await import('./imgbbService');
+    const res = await uploadDataUrlToImgBB(trimmed, `${label}_${uid.slice(0, 8)}_${Date.now()}`);
+    if (res.success && res.url) return res.url;
+    throw new Error(`Failed to upload ${label}. ${res.error || 'Please upload a smaller image and try again.'}`);
+  };
+
+  const avatarRaw = sanitizedData.avatar || sanitizedData.photoUrl || '';
+  if (typeof avatarRaw === 'string' && avatarRaw.startsWith('data:image/')) {
+    const hosted = await offloadIfInline(avatarRaw, 'teacher_avatar');
+    sanitizedData.avatar = hosted;
+    sanitizedData.photoUrl = hosted;
+  }
+  if (typeof sanitizedData.aadhaarDocUrl === 'string' && sanitizedData.aadhaarDocUrl.startsWith('data:image/')) {
+    sanitizedData.aadhaarDocUrl = await offloadIfInline(sanitizedData.aadhaarDocUrl, 'teacher_aadhaar');
+  }
+  if (sanitizedData.educationDetails?.tenth?.marksheetUrl?.startsWith('data:image/')) {
+    sanitizedData.educationDetails.tenth.marksheetUrl = await offloadIfInline(
+      sanitizedData.educationDetails.tenth.marksheetUrl,
+      'tenth_marksheet'
+    );
+  }
+  if (sanitizedData.educationDetails?.twelfth?.marksheetUrl?.startsWith('data:image/')) {
+    sanitizedData.educationDetails.twelfth.marksheetUrl = await offloadIfInline(
+      sanitizedData.educationDetails.twelfth.marksheetUrl,
+      'twelfth_marksheet'
+    );
+  }
+  if (sanitizedData.educationDetails?.degree?.marksheetUrl?.startsWith('data:image/')) {
+    sanitizedData.educationDetails.degree.marksheetUrl = await offloadIfInline(
+      sanitizedData.educationDetails.degree.marksheetUrl,
+      'degree_certificate'
+    );
+  }
+
   const feeAmount =
-    Number(profileData.monthlyFee) ||
-    (Number(profileData.hourlyRate) ? Number(profileData.hourlyRate) * 30 : 0);
+    Number(sanitizedData.monthlyFee) ||
+    (Number(sanitizedData.hourlyRate) ? Number(sanitizedData.hourlyRate) * 30 : 0);
 
   const availableTimings =
-    profileData.availableTimings ||
-    profileData.selectedTimings ||
-    profileData.availableTimeSlots ||
+    sanitizedData.availableTimings ||
+    sanitizedData.selectedTimings ||
+    sanitizedData.availableTimeSlots ||
     [];
 
-  const isAlreadyApproved = Boolean(profileData.isApproved === true || profileData.verified === true);
+  const isAlreadyApproved = Boolean(sanitizedData.isApproved === true || sanitizedData.verified === true);
   const now = new Date().toISOString();
 
   const completePayload = removeUndefinedFields({
-    ...profileData,
+    ...sanitizedData,
     uid,
-    id: profileData.id || uid,
+    id: sanitizedData.id || uid,
     profileCompleted: true,
     feeAmount,
-    monthlyFee: Number(profileData.monthlyFee) || feeAmount,
-    hourlyRate: Number(profileData.hourlyRate) || 0,
+    monthlyFee: Number(sanitizedData.monthlyFee) || feeAmount,
+    hourlyRate: Number(sanitizedData.hourlyRate) || 0,
     availableTimings,
-    selectedTimings: profileData.selectedTimings || availableTimings,
-    assignedParentName: profileData.assignedParentName || '',
-    assignedParents: profileData.assignedParents || [],
-    assignedStudents: profileData.assignedStudents || [],
-    status: profileData.status || (isAlreadyApproved ? 'approved' : 'pending'),
+    selectedTimings: sanitizedData.selectedTimings || availableTimings,
+    assignedParentName: sanitizedData.assignedParentName || '',
+    assignedParents: sanitizedData.assignedParents || [],
+    assignedStudents: sanitizedData.assignedStudents || [],
+    status: sanitizedData.status || (isAlreadyApproved ? 'approved' : 'pending'),
     isApproved: isAlreadyApproved,
     verified: isAlreadyApproved,
-    kycStatus: profileData.kycStatus || (isAlreadyApproved ? 'approved' : 'submitted'),
-    verificationStatus: profileData.verificationStatus || (isAlreadyApproved ? 'Verified Genuine Tutor' : 'Pending Verification'),
-    submittedAt: profileData.submittedAt || now,
+    kycStatus: sanitizedData.kycStatus || (isAlreadyApproved ? 'approved' : 'submitted'),
+    verificationStatus: sanitizedData.verificationStatus || (isAlreadyApproved ? 'Verified Genuine Tutor' : 'Pending Verification'),
+    submittedAt: sanitizedData.submittedAt || now,
     updatedAt: now
   });
 
@@ -1014,8 +1075,19 @@ export async function loginUserWithFirebase(
       throw wrongPassErr;
     }
 
+    // Best-effort Firebase Auth session so hardened Firestore rules verify the admin token
+    let resolvedAdminUid = 'admin_kumari_institute';
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email, password);
+      if (cred?.user?.uid) {
+        resolvedAdminUid = cred.user.uid;
+      }
+    } catch {
+      // If Firebase Auth uses Google Sign-In for this email, preserve session and allow Google sign-in
+    }
+
     const adminProfile: AppUserProfile = {
-      uid: 'admin_kumari_institute',
+      uid: resolvedAdminUid,
       name: 'Kumari Institute Admin',
       email: ADMIN_CREDENTIALS.email,
       role: 'admin',
@@ -2958,7 +3030,8 @@ export function subscribeToAllTeachersForAdmin(onTeachersUpdate: (teachers: Tuto
 
   const hydrateFallback = async () => {
     try {
-      const res = await fetch('/api/admin/teachers');
+      const headers = await getFirebaseAuthHeaders({ Accept: 'application/json' });
+      const res = await fetch('/api/admin/teachers', { headers });
       if (res.ok) {
         const body = await res.json();
         const serverList = Array.isArray(body?.teachers) ? body.teachers : [];
@@ -3284,8 +3357,9 @@ export async function fetchAllParentsForAdmin(): Promise<AppUserProfile[]> {
   const knownTutorUids = new Set<string>();
   const parentUidsWithBookings = new Set<string>();
 
+  const authHeaders = await getFirebaseAuthHeaders({ Accept: 'application/json' });
   const [serverResult, firestoreResult, teachersResult, bookingsResult] = await Promise.allSettled([
-    fetch('/api/admin/parents').then((r) => r.json()),
+    fetch('/api/admin/parents', { headers: authHeaders }).then((r) => r.json()),
     getDocs(collection(db, 'parents')),
     getDocs(collection(db, 'teachers')),
     getDocs(collection(db, 'tutor_bookings'))
@@ -3408,7 +3482,8 @@ export function subscribeToAllParentsForAdmin(onParentsUpdate: (parents: AppUser
   });
 
   // 1. Fetch from persistent server store (/api/admin/parents)
-  fetch('/api/admin/parents')
+  getFirebaseAuthHeaders({ Accept: 'application/json' })
+    .then((headers) => fetch('/api/admin/parents', { headers }))
     .then((r) => r.json())
     .then((res) => {
       if (res?.success && Array.isArray(res.parents)) {
@@ -3918,18 +3993,26 @@ export async function submitHomeTutorBooking(bookingData: {
 }
 
 /**
- * Listener for Home Tutor Bookings directly from Firestore collection 'tutor_bookings'
+ * Listener for Home Tutor Bookings directly from Firestore collection 'tutor_bookings'.
+ * Pass filter.parentUid or filter.tutorId for non-admin callers to satisfy strict security rules.
  */
-export function subscribeToRealtimeBookings(onBookingsUpdate: (bookings: any[]) => void): () => void {
+export function subscribeToRealtimeBookings(
+  onBookingsUpdate: (bookings: any[]) => void,
+  filter?: { parentUid?: string; tutorId?: string }
+): () => void {
   let active = true;
   let receivedLiveSnapshot = false;
+  const isScopedQuery = Boolean(filter?.parentUid || filter?.tutorId);
 
   const sortBookings = (list: any[]) =>
     [...list].sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
   const hydrateFromFallback = async () => {
+    if (isScopedQuery) return;
+
     try {
-      const res = await fetch('/api/bookings');
+      const headers = await getFirebaseAuthHeaders({ Accept: 'application/json' });
+      const res = await fetch('/api/bookings', { headers });
       if (res.ok) {
         const body = await res.json();
         const serverBookings = Array.isArray(body?.bookings) ? body.bookings : Array.isArray(body) ? body : [];
@@ -3952,12 +4035,20 @@ export function subscribeToRealtimeBookings(onBookingsUpdate: (bookings: any[]) 
     }
   };
 
-  hydrateFromFallback();
+  if (!isScopedQuery) {
+    hydrateFromFallback();
+  }
 
   try {
     const col = collection(db, "tutor_bookings");
+    const targetQuery = filter?.parentUid
+      ? query(col, where("parentUid", "==", filter.parentUid))
+      : filter?.tutorId
+      ? query(col, where("assignedTutorId", "==", filter.tutorId))
+      : col;
+
     const unsub = onSnapshot(
-      col,
+      targetQuery,
       (snapshot) => {
         if (!active) return;
         receivedLiveSnapshot = true;
@@ -3968,8 +4059,10 @@ export function subscribeToRealtimeBookings(onBookingsUpdate: (bookings: any[]) 
         onBookingsUpdate(sortBookings(firestoreBookings));
       },
       (err) => {
-        console.warn("Firestore tutor_bookings listener notice (using REST fallback):", err?.message || err);
-        hydrateFromFallback();
+        console.warn("Firestore tutor_bookings listener notice:", err?.message || err);
+        if (!isScopedQuery) {
+          hydrateFromFallback();
+        }
       }
     );
     return () => {
@@ -3985,8 +4078,8 @@ export function subscribeToRealtimeBookings(onBookingsUpdate: (bookings: any[]) 
 }
 
 /**
- * Real-time listener for booked time slots for a specific tutor
- * Listens directly to Firestore collection 'tutor_bookings' and 'teachers' doc
+ * Real-time listener for booked time slots for a specific tutor.
+ * Reads directly from the public 'teachers/{tutorId}' document (no private tutor_bookings PII exposure).
  */
 export function subscribeToTutorBookedSlots(
   tutorId: string,
@@ -3998,42 +4091,24 @@ export function subscribeToTutorBookedSlots(
   }
 
   try {
-    const colRef = collection(db, "tutor_bookings");
-    const unsubBookings = onSnapshot(
-      colRef,
-      (snapshot) => {
+    const teacherDocRef = doc(db, "teachers", tutorId);
+    const unsubTeacher = onSnapshot(
+      teacherDocRef,
+      (tSnap) => {
         const booked = new Set<string>();
-        snapshot.forEach((d) => {
-          const data = d.data();
-          const isTargetTutor = data.requestedTutorId === tutorId || data.assignedTutorId === tutorId;
-          const isActive = data.status !== 'rejected' && data.status !== 'cancelled';
-          if (isTargetTutor && isActive) {
-            if (data.preferredTimeSlot) booked.add(data.preferredTimeSlot.trim());
-            if (data.timeSlot) booked.add(data.timeSlot.trim());
-            if (data.timing) booked.add(data.timing.trim());
+        if (tSnap.exists()) {
+          const tData = tSnap.data();
+          if (Array.isArray(tData.bookedTimeSlots)) {
+            tData.bookedTimeSlots.forEach((s: string) => s && booked.add(String(s).trim()));
           }
-        });
-
-        // Also check teacher doc for any existing bookedTimeSlots or assignedStudents
-        getDoc(doc(db, "teachers", tutorId))
-          .then((tSnap) => {
-            if (tSnap.exists()) {
-              const tData = tSnap.data();
-              if (Array.isArray(tData.bookedTimeSlots)) {
-                tData.bookedTimeSlots.forEach((s: string) => s && booked.add(s.trim()));
-              }
-              if (Array.isArray(tData.assignedStudents)) {
-                tData.assignedStudents.forEach((std: any) => {
-                  if (std?.timing) booked.add(std.timing.trim());
-                  if (std?.timeSlot) booked.add(std.timeSlot.trim());
-                });
-              }
-            }
-            onSlotsUpdated(Array.from(booked));
-          })
-          .catch(() => {
-            onSlotsUpdated(Array.from(booked));
-          });
+          if (Array.isArray(tData.assignedStudents)) {
+            tData.assignedStudents.forEach((std: any) => {
+              if (std?.timing) booked.add(String(std.timing).trim());
+              if (std?.timeSlot) booked.add(String(std.timeSlot).trim());
+            });
+          }
+        }
+        onSlotsUpdated(Array.from(booked));
       },
       (err) => {
         console.warn("Real-time booked slots notice:", err);
@@ -4041,7 +4116,7 @@ export function subscribeToTutorBookedSlots(
       }
     );
 
-    return unsubBookings;
+    return unsubTeacher;
   } catch (err) {
     console.warn("Error setting up booked slots listener:", err);
     onSlotsUpdated([]);
@@ -4727,10 +4802,10 @@ export async function discontinueTutorBooking(params: {
       const pSnap = await getDoc(doc(db, 'parents', parentUid));
       if (pSnap.exists()) parentDocMap.set(pSnap.id, pSnap.data());
     }
-    if (parentEmailNorm) {
+    if (parentDocMap.size === 0 && parentEmailNorm) {
       const qEmail = query(collection(db, 'parents'), where('email', '==', parentEmailNorm));
-      const qSnap = await getDocs(qEmail);
-      qSnap.forEach((d) => {
+      const qSnap = await getDocs(qEmail).catch(() => null);
+      qSnap?.forEach((d) => {
         if (!parentDocMap.has(d.id)) parentDocMap.set(d.id, d.data());
       });
     }

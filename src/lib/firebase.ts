@@ -77,6 +77,28 @@ export function decodeFirestoreRestValue(val: any): any {
 }
 
 /**
+ * Returns Authorization header with the active Firebase Auth ID token when signed in.
+ * Ensures authenticated client & server REST requests satisfy hardened Firestore security rules.
+ */
+export async function getFirebaseAuthHeaders(
+  extraHeaders: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { ...extraHeaders };
+  try {
+    const currentUser = auth.currentUser;
+    if (currentUser) {
+      const token = await currentUser.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    }
+  } catch {
+    // Non-fatal: proceed without Authorization header for public collections
+  }
+  return headers;
+}
+
+/**
  * Resilient HTTPS REST fallback reader for a Firestore collection.
  * Used automatically whenever WebChannel/SDK real-time listeners encounter transient network issues.
  */
@@ -88,7 +110,8 @@ export async function fetchFirestoreCollectionRest<T = Record<string, any>>(
     FIRESTORE_DATABASE_ID
   )}/documents/${encodeURIComponent(collectionName)}?pageSize=${pageSize}`;
 
-  const resp = await fetch(url, { method: "GET", headers: { Accept: "application/json" } });
+  const headers = await getFirebaseAuthHeaders({ Accept: "application/json" });
+  const resp = await fetch(url, { method: "GET", headers });
   if (!resp.ok) {
     throw new Error(`Firestore REST ${collectionName} HTTP ${resp.status}`);
   }

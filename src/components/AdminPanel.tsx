@@ -113,6 +113,7 @@ import { IncomingBookings } from './IncomingBookings';
 import { uploadImageToImgBB } from '../services/imgbbService';
 import { AdminReceivedFeeTab } from './AdminReceivedFeeTab';
 import { AdminOffersTab } from './AdminOffersTab';
+import { getFirebaseAuthHeaders } from '../lib/firebase';
 import { useBackButtonDismiss } from '../hooks/useBackButtonDismiss';
 import {
   ReceivedFeeRecord,
@@ -572,11 +573,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (isSyncingData) return;
     setIsSyncingData(true);
     try {
+      const authHeaders = await getFirebaseAuthHeaders({ Accept: 'application/json' });
       const [tRes, pRes, bRes, fRes] = await Promise.allSettled([
-        fetch('/api/admin/teachers').then((r) => (r.ok ? r.json() : null)),
-        fetch('/api/admin/parents').then((r) => (r.ok ? r.json() : null)),
-        fetch('/api/bookings').then((r) => (r.ok ? r.json() : null)),
-        fetch('/api/admin/received-fees').then((r) => (r.ok ? r.json() : null))
+        fetch('/api/admin/teachers', { headers: authHeaders }).then((r) => (r.ok ? r.json() : null)),
+        fetch('/api/admin/parents', { headers: authHeaders }).then((r) => (r.ok ? r.json() : null)),
+        fetch('/api/bookings', { headers: authHeaders }).then((r) => (r.ok ? r.json() : null)),
+        fetch('/api/admin/received-fees', { headers: authHeaders }).then((r) => (r.ok ? r.json() : null))
       ]);
 
       let syncedSummary: string[] = [];

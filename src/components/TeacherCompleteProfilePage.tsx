@@ -41,7 +41,7 @@ import {
   INDIAN_UNIVERSITIES_A_TO_Z,
   INDIAN_COURSES_A_TO_Z
 } from '../data/educationData';
-import { uploadImageToImgBB } from '../services/imgbbService';
+import { uploadImageToImgBB, uploadDataUrlToImgBB } from '../services/imgbbService';
 import { compressImageToBase64 } from '../utils/imageUtils';
 import {
   TutorFeeStructure,
@@ -709,20 +709,25 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
     try {
       showToast('info', 'Processing & uploading profile photo...');
       const result = await uploadImageToImgBB(file, `teacher_profile_${Date.now()}`);
-      const finalUrl = result.url || localPreview;
-      setProfilePhotoUrl(finalUrl);
-      setProfilePhoto({
-        name: file.name,
-        size: result.size || `${Math.round(file.size / 1024)} KB`,
-        type: file.type,
-        dataUrl: localPreview,
-        imgbbUrl: finalUrl,
-        isUploading: false
-      });
-      showToast('success', 'Profile photo saved successfully!');
+      if (result.success && result.url) {
+        setProfilePhotoUrl(result.url);
+        setProfilePhoto({
+          name: file.name,
+          size: result.size || `${Math.round(file.size / 1024)} KB`,
+          type: file.type,
+          dataUrl: localPreview,
+          imgbbUrl: result.url,
+          isUploading: false
+        });
+        showToast('success', 'Profile photo uploaded successfully!');
+      } else {
+        setProfilePhoto((prev) => (prev ? { ...prev, isUploading: false, imgbbUrl: undefined } : null));
+        showToast('info', result.error || 'Photo preview saved — will automatically upload when you submit.');
+      }
     } catch (err: any) {
       console.warn('[Photo Upload] Notice:', err);
-      setProfilePhoto((prev) => (prev ? { ...prev, isUploading: false, dataUrl: localPreview, imgbbUrl: localPreview } : null));
+      setProfilePhoto((prev) => (prev ? { ...prev, isUploading: false, imgbbUrl: undefined } : null));
+      showToast('info', 'Photo preview saved — will retry upload on submit.');
     } finally {
       setIsUploadingPhoto(false);
       if (e.target) e.target.value = '';
@@ -804,11 +809,11 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
                 ...prev,
                 isUploading: false,
                 dataUrl: compressedBackup,
-                imgbbUrl: result.url || compressedBackup
+                imgbbUrl: undefined
               }
             : null
         );
-        showToast('success', `${sectionName} attached and ready!`);
+        showToast('info', result.error || `${sectionName} attached — will upload automatically when you submit.`);
       }
     } catch (err: any) {
       console.warn(`[${sectionName} Upload] Notice:`, err);
@@ -818,11 +823,11 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
               ...prev,
               isUploading: false,
               dataUrl: compressedBackup,
-              imgbbUrl: compressedBackup
+              imgbbUrl: undefined
             }
           : null
       );
-      showToast('info', `${sectionName} attached locally.`);
+      showToast('info', `${sectionName} attached — will retry upload when you submit.`);
     } finally {
       if (e.target) e.target.value = '';
     }
@@ -1219,6 +1224,66 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
       const effectiveMonthlyFee = effectiveSummary.minMonthlyFee > 0 ? effectiveSummary.minMonthlyFee : (Number(hourlyCharges) || 100) * 30;
       const effectiveHourlyRate = Math.max(50, Math.round(effectiveMonthlyFee / 30));
 
+      // Ensure every image/document is stored as a short hosted URL (never massive Base64 inside Firestore teachers/{uid})
+      const resolveHostedUrl = async (
+        candidateUrl: string | undefined,
+        label: string
+      ): Promise<string> => {
+        const trimmed = (candidateUrl || '').trim();
+        if (!trimmed) return '';
+        if (!trimmed.startsWith('data:')) return trimmed;
+        const uploaded = await uploadDataUrlToImgBB(trimmed, `${label}_${uid.slice(0, 8)}_${Date.now()}`);
+        if (uploaded.success && uploaded.url) {
+          return uploaded.url;
+        }
+        throw new Error(
+          `Could not upload ${label}. ${uploaded.error || 'Please re-upload a smaller image and try again.'}`
+        );
+      };
+
+      const isHosted = (u?: string) => Boolean(u && !u.startsWith('data:'));
+
+      const [
+        hostedAvatarUrl,
+        hostedTenthUrl,
+        hostedTwelfthUrl,
+        hostedDegreeUrl,
+        hostedAadhaarUrl
+      ] = await Promise.all([
+        resolveHostedUrl(
+          isHosted(profilePhoto?.imgbbUrl)
+            ? profilePhoto?.imgbbUrl
+            : isHosted(profilePhotoUrl)
+            ? profilePhotoUrl
+            : profilePhoto?.dataUrl || profilePhotoUrl,
+          'teacher_profile_photo'
+        ),
+        resolveHostedUrl(
+          isHosted(tenthImage?.imgbbUrl)
+            ? tenthImage?.imgbbUrl
+            : tenthImage?.dataUrl || (currentUser as any)?.educationDetails?.tenth?.marksheetUrl,
+          'tenth_marksheet'
+        ),
+        resolveHostedUrl(
+          isHosted(twelfthImage?.imgbbUrl)
+            ? twelfthImage?.imgbbUrl
+            : twelfthImage?.dataUrl || (currentUser as any)?.educationDetails?.twelfth?.marksheetUrl,
+          'twelfth_marksheet'
+        ),
+        resolveHostedUrl(
+          isHosted(degreeImage?.imgbbUrl)
+            ? degreeImage?.imgbbUrl
+            : degreeImage?.dataUrl || (currentUser as any)?.educationDetails?.degree?.marksheetUrl,
+          'degree_certificate'
+        ),
+        resolveHostedUrl(
+          isHosted(aadhaarImage?.imgbbUrl)
+            ? aadhaarImage?.imgbbUrl
+            : aadhaarImage?.dataUrl || (currentUser as any)?.aadhaarDocUrl,
+          'aadhaar_card'
+        )
+      ]);
+
       const teacherPayload = {
         fullName: fullName.trim(),
         name: fullName.trim(),
@@ -1263,7 +1328,7 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
             year: tenthYear.trim(),
             score: tenthScore.trim(),
             marksheetName: tenthImage?.name || '',
-            marksheetUrl: tenthImage?.imgbbUrl || tenthImage?.dataUrl || (currentUser as any)?.educationDetails?.tenth?.marksheetUrl || ''
+            marksheetUrl: hostedTenthUrl
           },
           twelfth: {
             college: twelfthCollege.trim(),
@@ -1271,7 +1336,7 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
             year: twelfthYear.trim(),
             score: twelfthScore.trim(),
             marksheetName: twelfthImage?.name || '',
-            marksheetUrl: twelfthImage?.imgbbUrl || twelfthImage?.dataUrl || (currentUser as any)?.educationDetails?.twelfth?.marksheetUrl || ''
+            marksheetUrl: hostedTwelfthUrl
           },
           degree: {
             university: effectiveDegreeCollege.trim(),
@@ -1279,7 +1344,7 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
             year: degreeYear.trim(),
             score: degreeScore.trim(),
             marksheetName: degreeImage?.name || '',
-            marksheetUrl: degreeImage?.imgbbUrl || degreeImage?.dataUrl || (currentUser as any)?.educationDetails?.degree?.marksheetUrl || ''
+            marksheetUrl: hostedDegreeUrl
           }
         },
         experienceYears: parseInt(experienceYears) || 2,
@@ -1301,12 +1366,12 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
           languages.other ? otherLanguageText : ''
         ].filter(Boolean),
         bio: bio.trim(),
-        avatar: profilePhoto?.imgbbUrl || profilePhotoUrl,
-        photoUrl: profilePhoto?.imgbbUrl || profilePhotoUrl,
+        avatar: hostedAvatarUrl,
+        photoUrl: hostedAvatarUrl,
         subjects: selectedSubjects,
         classesHandled: selectedClasses,
         aadhaarNumber: aadhaarNumber.trim(),
-        aadhaarDocUrl: aadhaarImage?.imgbbUrl || aadhaarImage?.dataUrl || (currentUser as any)?.aadhaarDocUrl || '',
+        aadhaarDocUrl: hostedAadhaarUrl,
         profileCompleted: true,
         kycStatus: isTeacherApproved ? ('approved' as const) : ('submitted' as const),
         verified: isTeacherApproved,
@@ -1345,10 +1410,10 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
           teacherType: 'both',
           feeStructure: sanitizedFees,
           boardsSupported: feeSummary.boardsSupported,
-          avatar: profilePhoto?.imgbbUrl || profilePhotoUrl,
+          avatar: hostedAvatarUrl,
           educationDetails: teacherPayload.educationDetails,
           aadhaarNumber: aadhaarNumber.trim(),
-          aadhaarDocUrl: teacherPayload.aadhaarDocUrl,
+          aadhaarDocUrl: hostedAadhaarUrl,
           availableTimeSlots
         });
       } catch (locErr) {
@@ -1382,8 +1447,8 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
         boardsSupported: feeSummary.boardsSupported,
         availableTimeSlots: availableTimeSlots,
         bio: bio.trim(),
-        avatar: profilePhoto?.imgbbUrl || profilePhotoUrl,
-        photoUrl: profilePhoto?.imgbbUrl || profilePhotoUrl,
+        avatar: hostedAvatarUrl,
+        photoUrl: hostedAvatarUrl,
         addressDetails: teacherPayload.addressDetails,
         educationDetails: teacherPayload.educationDetails,
         latitude: liveLocation.lat,
@@ -1391,7 +1456,7 @@ export const TeacherCompleteProfilePage: React.FC<TeacherCompleteProfilePageProp
         subjects: selectedSubjects,
         classesHandled: selectedClasses,
         aadhaarNumber: aadhaarNumber.trim(),
-        aadhaarDocUrl: teacherPayload.aadhaarDocUrl
+        aadhaarDocUrl: hostedAadhaarUrl
       };
 
       if (isTeacherApproved) {

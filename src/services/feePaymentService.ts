@@ -6,10 +6,11 @@ import {
   updateDoc,
   onSnapshot,
   query,
+  where,
   orderBy,
   arrayUnion
 } from 'firebase/firestore';
-import { db, fetchFirestoreCollectionRest } from '../lib/firebase';
+import { db, fetchFirestoreCollectionRest, getFirebaseAuthHeaders } from '../lib/firebase';
 import { AppUserProfile } from './firebaseAuth';
 
 export type FeePaymentMethod =
@@ -503,19 +504,28 @@ export async function verifyFeeRecordByAdmin(
 }
 
 /**
- * Real-time subscription to `received_fees` collection for Admin and Parent
+ * Real-time subscription to `received_fees` collection for Admin, Parent, and Tutor.
+ * Non-admin callers MUST pass parentUid or tutorId so Firestore security rules allow scoped queries.
  */
 export function subscribeToReceivedFees(
   callback: (records: ReceivedFeeRecord[]) => void,
-  parentUidFilter?: string
+  filter?: string | { parentUid?: string; tutorId?: string }
 ): () => void {
   let active = true;
   let receivedLiveSnapshot = false;
 
+  const parentUidFilter = typeof filter === 'string' ? filter : filter?.parentUid;
+  const tutorIdFilter = typeof filter === 'object' && filter ? filter.tutorId : undefined;
+  const isScopedUserQuery = Boolean(parentUidFilter || tutorIdFilter);
+
   const filterAndSort = (rawList: any[]): ReceivedFeeRecord[] => {
     const filtered = rawList
       .map((item) => ({ ...item, id: item.id || item.receiptNo }) as ReceivedFeeRecord)
-      .filter((item) => !parentUidFilter || item.parentUid === parentUidFilter);
+      .filter((item) => {
+        if (parentUidFilter) return item.parentUid === parentUidFilter;
+        if (tutorIdFilter) return item.tutorId === tutorIdFilter;
+        return true;
+      });
     filtered.sort(
       (a: any, b: any) =>
         new Date(b.paidAt || b.createdAt || 0).getTime() -
@@ -525,8 +535,12 @@ export function subscribeToReceivedFees(
   };
 
   const hydrateFallback = async () => {
+    // Only run full-collection admin fallback when unfiltered (Admin Panel)
+    if (isScopedUserQuery) return;
+
     try {
-      const res = await fetch('/api/admin/received-fees');
+      const headers = await getFirebaseAuthHeaders({ Accept: 'application/json' });
+      const res = await fetch('/api/admin/received-fees', { headers });
       if (res.ok) {
         const body = await res.json();
         const list = Array.isArray(body?.fees) ? body.fees : Array.isArray(body) ? body : [];
@@ -549,13 +563,20 @@ export function subscribeToReceivedFees(
     }
   };
 
-  hydrateFallback();
+  if (!isScopedUserQuery) {
+    hydrateFallback();
+  }
 
   try {
     const colRef = collection(db, 'received_fees');
+    const targetQuery = parentUidFilter
+      ? query(colRef, where('parentUid', '==', parentUidFilter))
+      : tutorIdFilter
+      ? query(colRef, where('tutorId', '==', tutorIdFilter))
+      : colRef;
 
     const unsubscribe = onSnapshot(
-      colRef,
+      targetQuery,
       (snapshot) => {
         if (!active) return;
         receivedLiveSnapshot = true;
@@ -566,8 +587,10 @@ export function subscribeToReceivedFees(
         callback(filterAndSort(list));
       },
       (err) => {
-        console.warn('[paymentService] subscribeToReceivedFees notice (using REST fallback):', err);
-        hydrateFallback();
+        console.warn('[paymentService] subscribeToReceivedFees notice:', err);
+        if (!isScopedUserQuery) {
+          hydrateFallback();
+        }
       }
     );
 

@@ -6,7 +6,8 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
-  query
+  query,
+  where
 } from 'firebase/firestore';
 import { db, fetchFirestoreCollectionRest } from '../lib/firebase';
 import type { ReceivedFeeRecord } from './feePaymentService';
@@ -526,7 +527,7 @@ export function subscribeToTutorWithdrawals(
 
   try {
     const unsubReqs = onSnapshot(
-      query(collection(db, 'withdrawal_requests')),
+      query(collection(db, 'withdrawal_requests'), where('tutorId', '==', tutorId)),
       (snapshot) => {
         remoteRequests = snapshot.docs.map((d) => d.data() as TutorWithdrawalRequest);
         emitMerged();
@@ -535,7 +536,7 @@ export function subscribeToTutorWithdrawals(
     );
 
     const unsubNotices = onSnapshot(
-      query(collection(db, 'withdrawal_notices')),
+      query(collection(db, 'withdrawal_notices'), where('tutorId', '==', tutorId)),
       (snapshot) => {
         remoteNotices = snapshot.docs.map((d) => d.data() as TutorWithdrawalRequest);
         emitMerged();
@@ -544,7 +545,7 @@ export function subscribeToTutorWithdrawals(
     );
 
     const unsubComplete = onSnapshot(
-      query(collection(db, 'complete_withdrawals')),
+      query(collection(db, 'complete_withdrawals'), where('tutorId', '==', tutorId)),
       (snapshot) => {
         remoteComplete = snapshot.docs.map((d) => d.data() as TutorWithdrawalRequest);
         emitMerged();

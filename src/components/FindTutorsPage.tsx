@@ -384,7 +384,8 @@ export const FindTutorsPage: React.FC<FindTutorsPageProps> = ({
     const userEmail = currentUser.email ? currentUser.email.toLowerCase().trim() : '';
     const userUid = currentUser.uid || '';
 
-    const unsub = subscribeToRealtimeBookings((allBookings) => {
+    const unsub = subscribeToRealtimeBookings(
+      (allBookings) => {
       const bookedSet = new Set<string>();
       const pendingSet = new Set<string>();
       if (Array.isArray(currentUser.hiredTutors)) {
@@ -431,7 +432,7 @@ export const FindTutorsPage: React.FC<FindTutorsPageProps> = ({
 
       setParentBookedTutorIds(bookedSet);
       setParentPendingTutorIds(pendingSet);
-    });
+    }, userUid ? { parentUid: userUid } : undefined);
 
     return () => unsub();
   }, [

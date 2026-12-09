@@ -351,6 +351,18 @@
         "createdAt": { "type": "string", "description": "ISO timestamp" }
       },
       "required": ["id", "actionType", "createdAt"]
+    },
+    "media_uploads": {
+      "title": "Media Uploads",
+      "description": "Individual compressed image blobs stored cleanly outside profile documents to avoid the 1MB Firestore document limit",
+      "properties": {
+        "id": { "type": "string", "description": "Random media document ID" },
+        "name": { "type": "string", "description": "Sanitized image label" },
+        "mimeType": { "type": "string", "description": "Allowed image MIME type (image/jpeg, image/png, image/webp, image/gif)" },
+        "base64": { "type": "string", "description": "Compressed base64 image data (capped under 830KB)" },
+        "createdAt": { "type": "string", "description": "Upload ISO timestamp" }
+      },
+      "required": ["id", "name", "mimeType", "base64", "createdAt"]
     }
   },
   "firestore": {
@@ -376,6 +388,7 @@
     "/success_stories/{storyId}": { "schema": "success_stories", "description": "Student toppers and testimonials" },
     "/hero_banners/{bannerId}": { "schema": "hero_banners", "description": "Homepage carousel banners" },
     "/offers/{offerId}": { "schema": "offers", "description": "Active promotional offers" },
-    "/activity_logs/{logId}": { "schema": "activity_logs", "description": "Admin payment and audit trail logs" }
+    "/activity_logs/{logId}": { "schema": "activity_logs", "description": "Admin payment and audit trail logs" },
+    "/media_uploads/{mediaId}": { "schema": "media_uploads", "description": "Dedicated single-image media storage referenced by /api/media/:mediaId" }
   }
 }

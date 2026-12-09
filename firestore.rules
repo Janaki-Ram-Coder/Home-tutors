@@ -1,11 +1,40 @@
 rules_version = '2';
+
+// =============================================================================
+// Kumari Institute — Production Cloud Firestore Security Rules
+// Project: kumariinstitute-80399 | Database: (default)
+//
+// Security Architecture:
+// 1. Default-deny catch-all at root (no test-mode expiration date).
+// 2. Strict authentication & verified-email admin checks (never trust unverified email claims).
+// 3. Explicit resource.data ownership checks on every private get/list rule.
+// 4. Schema, type, enum, and payload size validation on all creates and updates.
+// 5. Action-based diff().affectedKeys().hasOnly(...) rules for cross-document workflows
+//    (slot booking, parent fee payment, parent tutor discontinuation, verified reviews).
+// 6. Terminal state locking on discontinued bookings and immutable media/receipt records.
+// =============================================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
+
     // =========================================================================
-    // AUTHENTICATION & AUTHORIZATION HELPERS
+    // DEFAULT DENY (ZERO-TRUST BASELINE)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // CORE AUTHENTICATION, OWNERSHIP & VALIDATION HELPERS
     // =========================================================================
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() &&
+        request.auth.token.email != null &&
+        request.auth.token.email_verified == true;
     }
 
     function isOwner(userId) {
@@ -17,255 +46,635 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'kkumariinstitute@gmail.com' ||
+        (isEmailVerified() && (
+          request.auth.token.email == 'kkumariinstitute@gmail.com' ||
+          request.auth.token.email == 'rjanaki696@gmail.com'
+        )) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id != '.' &&
+        id != '..' &&
+        id.matches('^[a-zA-Z0-9._@+-]+$') &&
+        !id.matches('.*\\.\\..*');
     }
 
     function isNonEmptyString(val, maxLen) {
       return val is string && val.size() > 0 && val.size() <= maxLen;
     }
 
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is bool;
+    }
+
+    function isOptionalList(data, field, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is list && data[field].size() <= maxLen);
+    }
+
+    function isOptionalMap(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] is map;
+    }
+
+    function changedKeys() {
+      return incoming().diff(existing()).affectedKeys();
+    }
+
+    // =========================================================================
+    // DOMAIN ENTITY VALIDATORS
+    // =========================================================================
+    function isValidAdminDoc(data) {
+      return isNonEmptyString(data.uid, 128) &&
+        isNonEmptyString(data.email, 200) &&
+        data.role == 'admin' &&
+        isOptionalString(data, 'name', 120) &&
+        isOptionalString(data, 'createdAt', 64);
+    }
+
+    function isValidParentDoc(data) {
+      return isOptionalString(data, 'uid', 128) &&
+        isOptionalString(data, 'name', 120) &&
+        isOptionalString(data, 'fullName', 120) &&
+        isOptionalString(data, 'email', 200) &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalString(data, 'childName', 120) &&
+        isOptionalString(data, 'childGrade', 60) &&
+        isOptionalString(data, 'childBoard', 80) &&
+        isOptionalString(data, 'childSchool', 160) &&
+        isOptionalString(data, 'locality', 160) &&
+        isOptionalString(data, 'address', 500) &&
+        isOptionalList(data, 'bookedTutors', 100) &&
+        isOptionalList(data, 'hiredTutors', 100) &&
+        isOptionalList(data, 'enrolledCourses', 100) &&
+        isOptionalList(data, 'feeReceipts', 200) &&
+        isOptionalNumber(data, 'feesAmount', 0, 500000);
+    }
+
+    function isValidTeacherDoc(data) {
+      return isOptionalString(data, 'uid', 128) &&
+        isOptionalString(data, 'id', 128) &&
+        isOptionalString(data, 'name', 140) &&
+        isOptionalString(data, 'fullName', 140) &&
+        isOptionalString(data, 'email', 200) &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalString(data, 'bio', 4000) &&
+        isOptionalString(data, 'locationArea', 160) &&
+        isOptionalString(data, 'qualification', 200) &&
+        isOptionalString(data, 'highestQualification', 200) &&
+        isOptionalNumber(data, 'experienceYears', 0, 80) &&
+        isOptionalNumber(data, 'monthlyFee', 0, 200000) &&
+        isOptionalNumber(data, 'hourlyRate', 0, 50000) &&
+        isOptionalNumber(data, 'rating', 0, 5) &&
+        isOptionalNumber(data, 'reviewCount', 0, 5000) &&
+        isOptionalList(data, 'subjects', 60) &&
+        isOptionalList(data, 'classesHandled', 40) &&
+        isOptionalList(data, 'boardsSupported', 20) &&
+        isOptionalList(data, 'availableTimeSlots', 60) &&
+        isOptionalList(data, 'bookedTimeSlots', 60) &&
+        isOptionalList(data, 'assignedStudents', 100) &&
+        isOptionalList(data, 'reviews', 500) &&
+        isOptionalMap(data, 'feeStructure') &&
+        isOptionalMap(data, 'educationDetails') &&
+        isOptionalBool(data, 'verified') &&
+        isOptionalBool(data, 'isApproved') &&
+        isOptionalBool(data, 'profileCompleted');
+    }
+
+    function isValidTutorRequestDoc(data) {
+      return isOptionalString(data, 'uid', 128) &&
+        isOptionalString(data, 'name', 140) &&
+        isOptionalString(data, 'fullName', 140) &&
+        isOptionalString(data, 'email', 200) &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalString(data, 'locationArea', 160) &&
+        isOptionalString(data, 'status', 40) &&
+        isOptionalBool(data, 'profileCompleted');
+    }
+
+    function isValidBookingCreate(data) {
+      return data.parentUid == request.auth.uid &&
+        isNonEmptyString(data.studentName, 120) &&
+        isOptionalString(data, 'parentName', 120) &&
+        isOptionalString(data, 'parentEmail', 200) &&
+        isOptionalString(data, 'parentPhone', 40) &&
+        isOptionalString(data, 'studentGrade', 60) &&
+        isOptionalString(data, 'requestedTutorId', 128) &&
+        isOptionalString(data, 'requestedTutorName', 140) &&
+        isOptionalString(data, 'address', 500) &&
+        isOptionalString(data, 'locality', 160) &&
+        isOptionalString(data, 'preferredTimeSlot', 100) &&
+        isOptionalList(data, 'subjects', 30) &&
+        isOptionalNumber(data, 'requestedTutorMonthlyFee', 0, 200000) &&
+        (!('status' in data) || data.status == 'pending');
+    }
+
+    function isValidReceivedFeeCreate(data) {
+      return data.parentUid == request.auth.uid &&
+        isNonEmptyString(data.receiptNo, 80) &&
+        isNonEmptyString(data.studentName, 120) &&
+        isNonEmptyString(data.paidAt, 64) &&
+        data.amount is number &&
+        data.amount > 0 &&
+        data.amount <= 500000 &&
+        isOptionalString(data, 'tutorId', 128) &&
+        isOptionalString(data, 'tutorName', 140) &&
+        isOptionalString(data, 'parentName', 120) &&
+        isOptionalString(data, 'parentEmail', 200) &&
+        isOptionalString(data, 'parentPhone', 40) &&
+        isOptionalString(data, 'transactionId', 128) &&
+        isOptionalString(data, 'razorpayPaymentId', 128) &&
+        isOptionalString(data, 'razorpayOrderId', 128) &&
+        (!('status' in data) || data.status in ['paid', 'completed']) &&
+        (!('adminVerificationStatus' in data) || data.adminVerificationStatus == 'verified_gateway');
+    }
+
+    function isValidPaymentActivityLog(data) {
+      return data.actionType == 'payment_home_tutor' &&
+        data.category == 'payment_home_tutors' &&
+        data.status == 'success' &&
+        data.amount is number &&
+        data.amount > 0 &&
+        data.amount <= 500000 &&
+        isNonEmptyString(data.id, 80) &&
+        isNonEmptyString(data.receiptNo, 80) &&
+        isOptionalString(data, 'description', 600) &&
+        isOptionalString(data, 'entityName', 200);
+    }
+
+    function isValidWithdrawalCreate(data) {
+      return data.tutorId == request.auth.uid &&
+        isNonEmptyString(data.tutorName, 140) &&
+        data.amount is number &&
+        data.amount >= 1 &&
+        data.amount <= 500000 &&
+        data.status == 'pending' &&
+        data.paymentMethod in ['upi', 'bank_transfer'] &&
+        isOptionalString(data, 'upiId', 120) &&
+        isOptionalString(data, 'tutorEmail', 200) &&
+        isOptionalString(data, 'tutorPhone', 40) &&
+        isOptionalString(data, 'notes', 500) &&
+        isOptionalMap(data, 'bankDetails');
+    }
+
+    function isValidMediaUpload(data, mediaId) {
+      return data.id == mediaId &&
+        isNonEmptyString(data.name, 160) &&
+        data.mimeType in ['image/jpeg', 'image/png', 'image/webp', 'image/gif'] &&
+        isNonEmptyString(data.base64, 830000) &&
+        isNonEmptyString(data.createdAt, 64) &&
+        data.keys().hasOnly(['id', 'name', 'mimeType', 'base64', 'createdAt']);
+    }
+
+    function isValidTutorReview(data) {
+      return isNonEmptyString(data.tutorId, 128) &&
+        isNonEmptyString(data.parentName, 120) &&
+        isNonEmptyString(data.comment, 2000) &&
+        data.rating is number &&
+        data.rating >= 1 &&
+        data.rating <= 5 &&
+        isOptionalString(data, 'relation', 60) &&
+        isOptionalString(data, 'studentGrade', 60) &&
+        isOptionalString(data, 'schoolName', 160);
+    }
+
+    function isValidDemoBookingCreate(data) {
+      return isNonEmptyString(data.studentName, 120) &&
+        isNonEmptyString(data.phone, 40) &&
+        isOptionalString(data, 'parentName', 120) &&
+        isOptionalString(data, 'email', 200) &&
+        isOptionalString(data, 'studentClass', 60) &&
+        isOptionalString(data, 'subject', 160) &&
+        isOptionalString(data, 'mode', 60) &&
+        (!('userId' in data) || data.userId == null || data.userId == '' || (isSignedIn() && data.userId == request.auth.uid)) &&
+        (!('status' in data) || data.status in ['Pending', 'pending', 'New']);
+    }
+
+    function isValidOfflineDemoQueryCreate(data) {
+      return isNonEmptyString(data.phone, 40) &&
+        isOptionalString(data, 'studentName', 120) &&
+        isOptionalString(data, 'parentName', 120) &&
+        isOptionalString(data, 'grade', 60) &&
+        isOptionalString(data, 'subject', 160) &&
+        isOptionalString(data, 'message', 2000) &&
+        (!('status' in data) || data.status in ['Pending', 'pending', 'New']);
+    }
+
+    function isValidEnquiryCreate(data) {
+      return isNonEmptyString(data.name, 120) &&
+        isNonEmptyString(data.message, 2500) &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalString(data, 'email', 200) &&
+        isOptionalString(data, 'grade', 80);
+    }
+
+    function isValidNewsletterCreate(data) {
+      return isNonEmptyString(data.email, 200) &&
+        data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$') &&
+        isOptionalString(data, 'createdAt', 64);
+    }
+
     // =========================================================================
     // ADMIN ACCOUNTS & AUDIT LOGS
     // =========================================================================
     match /admins/{adminId} {
-      allow read: if isOwner(adminId) || isAdmin();
-      allow write: if isAdmin();
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminId) && isAdmin() && isValidAdminDoc(incoming());
+      allow delete: if isValidId(adminId) && isAdmin() && adminId != request.auth.uid;
     }
 
     match /activity_logs/{logId} {
-      allow read, write: if isAdmin();
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) && (
+        isAdmin() ||
+        (isSignedIn() && isValidPaymentActivityLog(incoming()))
+      );
+      allow update, delete: if isValidId(logId) && isAdmin();
     }
 
     // =========================================================================
     // USER PROFILES (PARENTS & TEACHERS)
     // =========================================================================
     match /parents/{parentId} {
-      allow read: if isOwner(parentId) || isAdmin();
-      allow create: if isAdmin() || (
-        isOwner(parentId) &&
-        (!('role' in request.resource.data) || request.resource.data.role == 'parent')
+      allow get: if isValidId(parentId) && (isOwner(parentId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(parentId) && (
+        isAdmin() || (
+          isOwner(parentId) &&
+          isValidParentDoc(incoming()) &&
+          (!('role' in incoming()) || incoming().role == 'parent') &&
+          (!('uid' in incoming()) || incoming().uid == request.auth.uid)
+        )
       );
-      allow update: if isAdmin() || (
-        isOwner(parentId) &&
-        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) ||
-          request.resource.data.role == resource.data.role)
+
+      allow update: if isValidId(parentId) && (
+        isAdmin() || (
+          isOwner(parentId) &&
+          isValidParentDoc(incoming()) &&
+          (!changedKeys().hasAny(['role']) || incoming().role == existing().get('role', 'parent')) &&
+          (!changedKeys().hasAny(['uid']) || incoming().uid == existing().get('uid', request.auth.uid))
+        )
       );
-      allow delete: if isAdmin();
+
+      allow delete: if isValidId(parentId) && isAdmin();
     }
 
     match /teachers/{teacherId} {
-      // Public tutor directory discovery
-      allow read: if true;
-      allow create: if isAdmin() || (
-        isOwner(teacherId) &&
-        (!('role' in request.resource.data) || request.resource.data.role == 'teacher') &&
-        (!('verified' in request.resource.data) || request.resource.data.verified == false) &&
-        (!('isApproved' in request.resource.data) || request.resource.data.isApproved == false)
+      // Public tutor directory discovery & booked slot availability
+      allow get, list: if true;
+
+      allow create: if isValidId(teacherId) && (
+        isAdmin() || (
+          isOwner(teacherId) &&
+          isValidTeacherDoc(incoming()) &&
+          (!('role' in incoming()) || incoming().role == 'teacher') &&
+          (!('verified' in incoming()) || incoming().verified == false) &&
+          (!('isApproved' in incoming()) || incoming().isApproved == false) &&
+          (!('status' in incoming()) || incoming().status != 'approved')
+        )
       );
-      allow update: if isAdmin() || (
-        isOwner(teacherId) &&
-        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'verified', 'isApproved']) || (
-          request.resource.data.get('verified', false) == resource.data.get('verified', false) &&
-          request.resource.data.get('isApproved', false) == resource.data.get('isApproved', false) &&
-          request.resource.data.get('role', 'teacher') == resource.data.get('role', 'teacher')
-        ))
+
+      allow update: if isValidId(teacherId) && (
+        isAdmin() ||
+        // 1. Tutor editing their own profile (strictly blocks self-verification / role change)
+        (
+          isOwner(teacherId) &&
+          isValidTeacherDoc(incoming()) &&
+          (!changedKeys().hasAny(['role', 'verified', 'isApproved', 'verificationStatus']) || (
+            incoming().get('role', 'teacher') == existing().get('role', 'teacher') &&
+            incoming().get('verified', false) == existing().get('verified', false) &&
+            incoming().get('isApproved', false) == existing().get('isApproved', false) &&
+            incoming().get('verificationStatus', '') == existing().get('verificationStatus', '')
+          )) &&
+          (!changedKeys().hasAny(['status']) ||
+            incoming().status == existing().get('status', 'pending') ||
+            incoming().status in ['pending', 'under_review'])
+        ) ||
+        // 2. Signed-in parent reserving a time slot during booking submission
+        (
+          isSignedIn() &&
+          changedKeys().hasOnly(['bookedTimeSlots', 'lastBookedAt']) &&
+          incoming().bookedTimeSlots is list &&
+          incoming().bookedTimeSlots.size() <= 60 &&
+          isOptionalString(incoming(), 'lastBookedAt', 64)
+        ) ||
+        // 3. Signed-in parent discontinuing their assigned tutor (may only remove, never add students)
+        (
+          isSignedIn() &&
+          changedKeys().hasOnly([
+            'assignedStudents',
+            'isBooked',
+            'bookingStatus',
+            'bookedByStudentName',
+            'bookedByParentName',
+            'bookedByParentPhone',
+            'bookedTimeSlots',
+            'updatedAt'
+          ]) &&
+          incoming().assignedStudents is list &&
+          incoming().assignedStudents.size() <= existing().get('assignedStudents', []).size() &&
+          isOptionalList(incoming(), 'bookedTimeSlots', 60) &&
+          isOptionalBool(incoming(), 'isBooked') &&
+          isOptionalString(incoming(), 'bookingStatus', 40) &&
+          isOptionalString(incoming(), 'updatedAt', 64)
+        ) ||
+        // 4. Signed-in parent appending a tutor review and recalculating rating summary
+        (
+          isSignedIn() &&
+          changedKeys().hasOnly(['reviews', 'rating', 'reviewCount', 'updatedAt']) &&
+          incoming().reviews is list &&
+          incoming().reviews.size() <= 500 &&
+          incoming().rating is number &&
+          incoming().rating >= 0 &&
+          incoming().rating <= 5 &&
+          incoming().reviewCount is number &&
+          incoming().reviewCount >= 0 &&
+          incoming().reviewCount <= 500 &&
+          isOptionalString(incoming(), 'updatedAt', 64)
+        )
       );
-      allow delete: if isAdmin();
+
+      allow delete: if isValidId(teacherId) && isAdmin();
     }
 
     match /tutors_requests/{tutorRequestId} {
-      allow read: if isOwner(tutorRequestId) || isAdmin();
-      allow create, update: if isOwner(tutorRequestId) || isAdmin();
-      allow delete: if isOwner(tutorRequestId) || isAdmin();
+      allow get: if isValidId(tutorRequestId) && (isOwner(tutorRequestId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(tutorRequestId) && (
+        isAdmin() || (
+          isOwner(tutorRequestId) &&
+          isValidTutorRequestDoc(incoming()) &&
+          (!('status' in incoming()) || incoming().status != 'approved')
+        )
+      );
+
+      allow update: if isValidId(tutorRequestId) && (
+        isAdmin() || (
+          isOwner(tutorRequestId) &&
+          isValidTutorRequestDoc(incoming()) &&
+          (!('status' in incoming()) || incoming().status != 'approved')
+        )
+      );
+
+      allow delete: if isValidId(tutorRequestId) && (isOwner(tutorRequestId) || isAdmin());
     }
 
+    // Legacy retired collection (consolidated into 'teachers') — admin-only maintenance
     match /complete_tutors/{tutorId} {
-      allow read: if true;
-      allow create: if isAdmin() || (
-        isOwner(tutorId) &&
-        (!('verified' in request.resource.data) || request.resource.data.verified == false) &&
-        (!('isApproved' in request.resource.data) || request.resource.data.isApproved == false)
-      );
-      allow update: if isAdmin() || (
-        isOwner(tutorId) &&
-        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['verified', 'isApproved']) || (
-          request.resource.data.get('verified', false) == resource.data.get('verified', false) &&
-          request.resource.data.get('isApproved', false) == resource.data.get('isApproved', false)
-        ))
-      );
-      allow delete: if isAdmin();
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isValidId(tutorId) && isAdmin();
     }
 
     // =========================================================================
     // HOME TUTOR BOOKINGS & FEE LEDGERS
     // =========================================================================
     match /incoming_bookings/{bookingId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.parentUid == request.auth.uid ||
-        resource.data.requestedTutorId == request.auth.uid
+      allow get, list: if isAdmin() || (isSignedIn() && (
+        existing().parentUid == request.auth.uid ||
+        existing().requestedTutorId == request.auth.uid
       ));
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.resource.data.parentUid == request.auth.uid &&
-        isNonEmptyString(request.resource.data.studentName, 120)
+
+      allow create: if isValidId(bookingId) && (
+        isAdmin() || (isSignedIn() && isValidBookingCreate(incoming()))
       );
-      allow update, delete: if isAdmin();
+
+      allow update, delete: if isValidId(bookingId) && isAdmin();
     }
 
     match /tutor_bookings/{bookingId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.parentUid == request.auth.uid ||
-        resource.data.requestedTutorId == request.auth.uid ||
-        resource.data.assignedTutorId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.parentEmail == request.auth.token.email)
+      allow get, list: if isAdmin() || (isSignedIn() && (
+        existing().parentUid == request.auth.uid ||
+        existing().requestedTutorId == request.auth.uid ||
+        existing().assignedTutorId == request.auth.uid
       ));
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.resource.data.parentUid == request.auth.uid &&
-        isNonEmptyString(request.resource.data.studentName, 120)
+
+      allow create: if isValidId(bookingId) && (
+        isAdmin() || (isSignedIn() && isValidBookingCreate(incoming()))
       );
-      allow update, delete: if isAdmin();
+
+      allow update: if isValidId(bookingId) && (
+        isAdmin() ||
+        // 1. Parent recording a verified monthly fee payment on their own active booking
+        (
+          isSignedIn() &&
+          existing().parentUid == request.auth.uid &&
+          existing().get('status', '') != 'discontinued' &&
+          changedKeys().hasOnly([
+            'lastFeePaidAt',
+            'nextFeeDueAt',
+            'nextFeeDueDate',
+            'lastReceiptNo',
+            'razorpayPaymentId',
+            'paymentStatus'
+          ]) &&
+          incoming().paymentStatus == 'paid' &&
+          isNonEmptyString(incoming().lastFeePaidAt, 64) &&
+          isNonEmptyString(incoming().lastReceiptNo, 80) &&
+          isOptionalString(incoming(), 'nextFeeDueAt', 64) &&
+          isOptionalString(incoming(), 'nextFeeDueDate', 64) &&
+          isOptionalString(incoming(), 'razorpayPaymentId', 128)
+        ) ||
+        // 2. Parent discontinuing their own booking (terminal state lock once discontinued)
+        (
+          isSignedIn() &&
+          existing().parentUid == request.auth.uid &&
+          existing().get('status', '') != 'discontinued' &&
+          changedKeys().hasOnly(['status', 'discontinuedAt', 'discontinuedBy', 'updatedAt']) &&
+          incoming().status == 'discontinued' &&
+          incoming().discontinuedBy == 'parent' &&
+          isNonEmptyString(incoming().discontinuedAt, 64) &&
+          isNonEmptyString(incoming().updatedAt, 64)
+        )
+      );
+
+      allow delete: if isValidId(bookingId) && isAdmin();
     }
 
     match /received_fees/{feeId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.parentUid == request.auth.uid ||
-        resource.data.tutorId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.parentEmail == request.auth.token.email)
+      allow get, list: if isAdmin() || (isSignedIn() && (
+        existing().parentUid == request.auth.uid ||
+        existing().tutorId == request.auth.uid
       ));
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.resource.data.parentUid == request.auth.uid &&
-        request.resource.data.amount is number &&
-        request.resource.data.amount > 0
+
+      allow create: if isValidId(feeId) && (
+        isAdmin() || (isSignedIn() && isValidReceivedFeeCreate(incoming()))
       );
-      allow update, delete: if isAdmin();
+
+      allow update, delete: if isValidId(feeId) && isAdmin();
     }
 
     // =========================================================================
     // TUTOR WITHDRAWALS & PAYOUTS
     // =========================================================================
     match /withdrawal_notices/{noticeId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.tutorId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.tutorEmail == request.auth.token.email)
-      ));
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.resource.data.tutorId == request.auth.uid &&
-        request.resource.data.amount is number &&
-        request.resource.data.amount >= 1
+      allow get, list: if isAdmin() || (
+        isSignedIn() && existing().tutorId == request.auth.uid
       );
-      allow update, delete: if isAdmin();
+
+      allow create: if isValidId(noticeId) && (
+        isAdmin() || (isSignedIn() && isValidWithdrawalCreate(incoming()))
+      );
+
+      allow update, delete: if isValidId(noticeId) && isAdmin();
     }
 
     match /withdrawal_requests/{requestId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.tutorId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.tutorEmail == request.auth.token.email)
-      ));
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        request.resource.data.tutorId == request.auth.uid &&
-        request.resource.data.amount is number &&
-        request.resource.data.amount >= 1
+      allow get, list: if isAdmin() || (
+        isSignedIn() && existing().tutorId == request.auth.uid
       );
-      allow update, delete: if isAdmin();
+
+      allow create: if isValidId(requestId) && (
+        isAdmin() || (isSignedIn() && isValidWithdrawalCreate(incoming()))
+      );
+
+      allow update, delete: if isValidId(requestId) && isAdmin();
     }
 
     match /complete_withdrawals/{withdrawalId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.tutorId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.tutorEmail == request.auth.token.email)
-      ));
-      allow write: if isAdmin();
+      allow get, list: if isAdmin() || (
+        isSignedIn() && existing().tutorId == request.auth.uid
+      );
+
+      allow create, update, delete: if isValidId(withdrawalId) && isAdmin();
+    }
+
+    // =========================================================================
+    // DEDICATED IMAGE MEDIA STORE (/api/upload-image & /api/media/:mediaId)
+    // =========================================================================
+    match /media_uploads/{mediaId} {
+      // Single-document lookup by unguessable random ID; collection listing strictly blocked
+      allow get: if isValidId(mediaId);
+      allow list: if false;
+      allow create: if isValidId(mediaId) && isSignedIn() && isValidMediaUpload(incoming(), mediaId);
+      allow update: if false;
+      allow delete: if isValidId(mediaId) && isAdmin();
     }
 
     // =========================================================================
     // REVIEWS, PUBLIC LEADS & NEWSLETTER
     // =========================================================================
     match /tutors_reviews/{reviewId} {
-      allow read: if true;
-      allow create: if isAdmin() || (
-        isSignedIn() &&
-        isNonEmptyString(request.resource.data.tutorId, 128) &&
-        isNonEmptyString(request.resource.data.comment, 2000) &&
-        request.resource.data.rating is number &&
-        request.resource.data.rating >= 1 &&
-        request.resource.data.rating <= 5
+      allow get, list: if true;
+
+      allow create: if isValidId(reviewId) && (
+        isAdmin() || (isSignedIn() && isValidTutorReview(incoming()))
       );
-      allow update, delete: if isAdmin();
+
+      allow update, delete: if isValidId(reviewId) && isAdmin();
     }
 
     match /demo_bookings/{bookingId} {
-      allow read: if isAdmin() || (isSignedIn() && (
-        resource.data.userId == request.auth.uid ||
-        resource.data.teacherId == request.auth.uid ||
-        resource.data.assignedTeacherId == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.email == request.auth.token.email)
+      allow get, list: if isAdmin() || (isSignedIn() && (
+        existing().userId == request.auth.uid ||
+        existing().teacherId == request.auth.uid ||
+        existing().assignedTeacherId == request.auth.uid
       ));
-      allow create: if isNonEmptyString(request.resource.data.studentName, 120) &&
-        isNonEmptyString(request.resource.data.phone, 40);
-      allow update, delete: if isAdmin();
+
+      allow create: if isValidId(bookingId) && isValidDemoBookingCreate(incoming());
+      allow update, delete: if isValidId(bookingId) && isAdmin();
     }
 
     match /offline_demo_queries/{queryId} {
-      allow read: if isAdmin();
-      allow create: if isNonEmptyString(request.resource.data.phone, 40);
-      allow update, delete: if isAdmin();
+      allow get, list: if isAdmin();
+      allow create: if isValidId(queryId) && isValidOfflineDemoQueryCreate(incoming());
+      allow update, delete: if isValidId(queryId) && isAdmin();
     }
 
     match /enquiries/{enquiryId} {
-      allow read: if isAdmin();
-      allow create: if isNonEmptyString(request.resource.data.name, 120) &&
-        isNonEmptyString(request.resource.data.message, 2500);
-      allow update, delete: if isAdmin();
+      allow get, list: if isAdmin();
+      allow create: if isValidId(enquiryId) && isValidEnquiryCreate(incoming());
+      allow update, delete: if isValidId(enquiryId) && isAdmin();
     }
 
     match /newsletter_subscribers/{subscriberId} {
-      allow read: if isAdmin();
-      allow create: if isNonEmptyString(request.resource.data.email, 200);
-      allow update, delete: if isAdmin();
+      allow get, list: if isAdmin();
+      allow create: if isValidId(subscriberId) && isValidNewsletterCreate(incoming());
+      allow update, delete: if isValidId(subscriberId) && isAdmin();
     }
 
     // =========================================================================
-    // CMS COLLECTIONS (PUBLIC READ, ADMIN WRITE)
+    // CMS COLLECTIONS (PUBLIC READ, ADMIN-ONLY VALIDATED WRITE)
     // =========================================================================
     match /gallery/{itemId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get, list: if true;
+      allow create, update: if isValidId(itemId) && isAdmin() &&
+        isNonEmptyString(incoming().title, 160);
+      allow delete: if isValidId(itemId) && isAdmin();
     }
 
     match /gallery_manager/{itemId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get, list: if true;
+      allow create, update: if isValidId(itemId) && isAdmin() &&
+        isNonEmptyString(incoming().title, 160);
+      allow delete: if isValidId(itemId) && isAdmin();
     }
 
     match /gallery_items/{itemId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get, list: if true;
+      allow create, update: if isValidId(itemId) && isAdmin() &&
+        isNonEmptyString(incoming().title, 160);
+      allow delete: if isValidId(itemId) && isAdmin();
     }
 
     match /success_stories/{storyId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get, list: if true;
+      allow create, update: if isValidId(storyId) && isAdmin() &&
+        isNonEmptyString(incoming().studentName, 140) &&
+        isOptionalString(incoming(), 'testimonial', 3000);
+      allow delete: if isValidId(storyId) && isAdmin();
     }
 
     match /hero_banners/{bannerId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get, list: if true;
+      allow create, update: if isValidId(bannerId) && isAdmin() &&
+        isNonEmptyString(incoming().url, 1000);
+      allow delete: if isValidId(bannerId) && isAdmin();
     }
 
     match /offers/{offerId} {
-      allow read: if true;
-      allow write: if isAdmin();
+      allow get, list: if true;
+      allow create, update: if isValidId(offerId) && isAdmin() &&
+        isNonEmptyString(incoming().title, 240) &&
+        isNonEmptyString(incoming().expiryDate, 40);
+      allow delete: if isValidId(offerId) && isAdmin();
     }
 
-    // Connectivity probe document
+    // Connectivity health probe document (single known doc only)
     match /_probe/{probeId} {
-      allow read: if true;
+      allow get: if probeId == 'health';
+      allow list, write: if false;
     }
   }
 }

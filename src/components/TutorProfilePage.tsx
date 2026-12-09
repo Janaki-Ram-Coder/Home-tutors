@@ -174,37 +174,40 @@ export const TutorProfilePage: React.FC<TutorProfilePageProps> = ({
     const userEmail = currentUser.email ? currentUser.email.toLowerCase().trim() : '';
     const userUid = currentUser.uid || '';
 
-    const unsub = subscribeToRealtimeBookings((allBookings) => {
-      const matched = allBookings.some((b: any) => {
-        const matchesTutor =
-          b.requestedTutorId === tutor.id || b.assignedTutorId === tutor.id;
-        if (!matchesTutor) return false;
-        const isCompleted =
-          b.status === 'accepted' ||
-          b.status === 'assigned' ||
-          b.status === 'completed' ||
-          b.status === 'confirmed' ||
-          b.status === 'reassigned' ||
-          b.status === 'pending';
-        if (!isCompleted) return false;
+    const unsub = subscribeToRealtimeBookings(
+      (allBookings) => {
+        const matched = allBookings.some((b: any) => {
+          const matchesTutor =
+            b.requestedTutorId === tutor.id || b.assignedTutorId === tutor.id;
+          if (!matchesTutor) return false;
+          const isCompleted =
+            b.status === 'accepted' ||
+            b.status === 'assigned' ||
+            b.status === 'completed' ||
+            b.status === 'confirmed' ||
+            b.status === 'reassigned' ||
+            b.status === 'pending';
+          if (!isCompleted) return false;
 
-        const bPhone = b.parentPhone ? b.parentPhone.replace(/\D/g, '') : '';
-        const bEmail = b.parentEmail ? b.parentEmail.toLowerCase().trim() : '';
-        const bUid = b.parentUid || '';
-        return (
-          Boolean(userUid && bUid && userUid === bUid) ||
-          Boolean(userEmail && bEmail && userEmail === bEmail) ||
-          Boolean(
-            normPhone &&
-              bPhone &&
-              normPhone.length >= 10 &&
-              bPhone.length >= 10 &&
-              normPhone.slice(-10) === bPhone.slice(-10)
-          )
-        );
-      });
-      setRealtimeBookedByParent(Boolean(hasInProfile || matched));
-    });
+          const bPhone = b.parentPhone ? b.parentPhone.replace(/\D/g, '') : '';
+          const bEmail = b.parentEmail ? b.parentEmail.toLowerCase().trim() : '';
+          const bUid = b.parentUid || '';
+          return (
+            Boolean(userUid && bUid && userUid === bUid) ||
+            Boolean(userEmail && bEmail && userEmail === bEmail) ||
+            Boolean(
+              normPhone &&
+                bPhone &&
+                normPhone.length >= 10 &&
+                bPhone.length >= 10 &&
+                normPhone.slice(-10) === bPhone.slice(-10)
+            )
+          );
+        });
+        setRealtimeBookedByParent(Boolean(hasInProfile || matched));
+      },
+      userUid ? { parentUid: userUid } : undefined
+    );
 
     return () => unsub();
   }, [

@@ -109,16 +109,25 @@ function decodeFirestoreValueServer(val: any): any {
   return undefined;
 }
 
-async function fetchLiveFirestoreCollectionServer(collectionName: string, forceFresh = false): Promise<any[]> {
-  const cached = firestoreRestCache.get(collectionName);
-  if (!forceFresh && cached && Date.now() - cached.ts < FIRESTORE_CACHE_TTL_MS) {
+async function fetchLiveFirestoreCollectionServer(
+  collectionName: string,
+  forceFresh = false,
+  authHeader?: string
+): Promise<any[]> {
+  const hasAuth = Boolean(authHeader && authHeader.trim().startsWith("Bearer "));
+  const cached = !hasAuth ? firestoreRestCache.get(collectionName) : undefined;
+  if (!hasAuth && !forceFresh && cached && Date.now() - cached.ts < FIRESTORE_CACHE_TTL_MS) {
     return cached.data;
   }
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/${encodeURIComponent(
       FIRESTORE_DB_ID
     )}/documents/${encodeURIComponent(collectionName)}?pageSize=300`;
-    const resp = await fetch(url, { headers: { Accept: "application/json" } });
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (hasAuth && authHeader) {
+      headers.Authorization = authHeader.trim();
+    }
+    const resp = await fetch(url, { headers });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const payload: any = await resp.json();
     const docs = Array.isArray(payload?.documents) ? payload.documents : [];
@@ -135,7 +144,9 @@ async function fetchLiveFirestoreCollectionServer(collectionName: string, forceF
         id: docId
       };
     });
-    firestoreRestCache.set(collectionName, { ts: Date.now(), data: parsed });
+    if (!hasAuth) {
+      firestoreRestCache.set(collectionName, { ts: Date.now(), data: parsed });
+    }
     return parsed;
   } catch (err) {
     console.warn(`[Server Firestore Sync] ${collectionName} read notice:`, (err as any)?.message || err);
@@ -231,9 +242,9 @@ function normalizeServerTutorRecord(rawDoc: any): Tutor | null {
   return normalized as Tutor;
 }
 
-async function getMergedLiveTeachersServer(): Promise<Tutor[]> {
+async function getMergedLiveTeachersServer(authHeader?: string): Promise<Tutor[]> {
   // Single authoritative tutor collection: 'teachers' (complete_tutors retired).
-  const fsTeachers = await fetchLiveFirestoreCollectionServer("teachers");
+  const fsTeachers = await fetchLiveFirestoreCollectionServer("teachers", false, authHeader);
   const teachersById = new Map<string, any>();
 
   for (const d of fsTeachers) {
@@ -847,8 +858,8 @@ app.get("/api/teachers", async (req, res) => {
 });
 
 // 2b. Admin Endpoint: Get All Teachers (Pending, Approved & Rejected with full certificates)
-app.get("/api/admin/teachers", async (_req, res) => {
-  const realTeachers = await getMergedLiveTeachersServer();
+app.get("/api/admin/teachers", async (req, res) => {
+  const realTeachers = await getMergedLiveTeachersServer(req.headers.authorization);
   res.json({
     success: true,
     total: realTeachers.length,
@@ -1322,8 +1333,12 @@ app.post("/api/teachers/register-location", (req, res) => {
 // ---------------------------------------------------------------------------
 
 // Get all bookings (for Admin Panel & notifications) - synced live with Firestore 'tutor_bookings'
-app.get("/api/bookings", async (_req, res) => {
-  const liveFirestoreBookings = await fetchLiveFirestoreCollectionServer("tutor_bookings");
+app.get("/api/bookings", async (req, res) => {
+  const liveFirestoreBookings = await fetchLiveFirestoreCollectionServer(
+    "tutor_bookings",
+    false,
+    req.headers.authorization
+  );
   const mergedMap = new Map<string, any>();
 
   bookingsDatabase.forEach((b: any) => {
@@ -1347,8 +1362,12 @@ app.get("/api/bookings", async (_req, res) => {
 });
 
 // Get all received fee records (for Admin Panel fallback) - synced live with Firestore 'received_fees'
-app.get("/api/admin/received-fees", async (_req, res) => {
-  const liveFees = await fetchLiveFirestoreCollectionServer("received_fees");
+app.get("/api/admin/received-fees", async (req, res) => {
+  const liveFees = await fetchLiveFirestoreCollectionServer(
+    "received_fees",
+    false,
+    req.headers.authorization
+  );
   liveFees.sort(
     (a, b) =>
       new Date(b.paidAt || b.createdAt || 0).getTime() -
@@ -2381,12 +2400,13 @@ app.get("/api/users/:identifier", (req, res) => {
   res.json({ success: true, user });
 });
 
-app.get("/api/admin/parents", async (_req, res) => {
+app.get("/api/admin/parents", async (req, res) => {
+  const authHeader = req.headers.authorization;
   const [liveFirestoreParents, liveFirestoreTeachers, liveBookings, liveFees] = await Promise.all([
-    fetchLiveFirestoreCollectionServer("parents"),
-    fetchLiveFirestoreCollectionServer("teachers"),
-    fetchLiveFirestoreCollectionServer("tutor_bookings"),
-    fetchLiveFirestoreCollectionServer("received_fees")
+    fetchLiveFirestoreCollectionServer("parents", false, authHeader),
+    fetchLiveFirestoreCollectionServer("teachers", false, authHeader),
+    fetchLiveFirestoreCollectionServer("tutor_bookings", false, authHeader),
+    fetchLiveFirestoreCollectionServer("received_fees", false, authHeader)
   ]);
 
   // Build set of known Tutor UIDs (active teachers + tutors referenced in bookings/fees)
@@ -2903,17 +2923,139 @@ app.delete("/api/admin/hero-banners/:id", (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// IMGBB SERVER-SIDE UPLOAD PROXY (keeps IMGBB_API_KEY off client bundle)
+// IMGBB SERVER-SIDE UPLOAD PROXY + DEDICATED FIRESTORE MEDIA FALLBACK
+// Keeps IMGBB_API_KEY off client bundle and guarantees short hosted URLs
+// (never raw Base64 inside teachers/{uid} which would exceed Firestore's 1MB limit).
 // ---------------------------------------------------------------------------
-app.post("/api/upload-image", async (req, res) => {
-  const apiKey = (process.env.IMGBB_API_KEY || process.env.VITE_IMGBB_API_KEY || "").trim();
-  if (!apiKey) {
-    return res.status(500).json({
+const mediaBinaryCache = new Map<string, { mimeType: string; buffer: Buffer }>();
+const MAX_MEDIA_CACHE_ENTRIES = 80;
+
+function detectImageMimeFromBase64(b64: string, fallbackMime = "image/jpeg"): string {
+  if (b64.startsWith("iVBORw0KGgo")) return "image/png";
+  if (b64.startsWith("/9j/")) return "image/jpeg";
+  if (b64.startsWith("UklGR")) return "image/webp";
+  if (b64.startsWith("R0lGOD")) return "image/gif";
+  return fallbackMime;
+}
+
+async function saveImageToFirestoreMedia(
+  strippedBase64: string,
+  mimeType: string,
+  cleanName: string,
+  authHeader?: string
+): Promise<{ success: boolean; mediaId?: string; url?: string; error?: string }> {
+  // Each media document holds ONLY ONE image (hard safety cap well under Firestore's 1,048,576-byte limit)
+  if (strippedBase64.length > 820_000) {
+    return {
       success: false,
-      message: "Image upload service is not configured on the server (missing IMGBB_API_KEY)."
-    });
+      error: "Image is too large even after compression. Please upload a smaller image (under 600 KB)."
+    };
   }
 
+  const safeSlug = cleanName.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "img";
+  const mediaId = `${safeSlug}_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/${encodeURIComponent(
+    FIRESTORE_DB_ID
+  )}/documents/media_uploads/${encodeURIComponent(mediaId)}`;
+
+  const payload = {
+    fields: {
+      id: { stringValue: mediaId },
+      name: { stringValue: cleanName },
+      mimeType: { stringValue: mimeType },
+      base64: { stringValue: strippedBase64 },
+      createdAt: { stringValue: new Date().toISOString() }
+    }
+  };
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (authHeader && authHeader.trim().startsWith("Bearer ")) {
+    headers.Authorization = authHeader.trim();
+  }
+
+  const resp = await fetch(docUrl, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify(payload)
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    return {
+      success: false,
+      error: `Fallback media storage failed (HTTP ${resp.status}): ${errText.slice(0, 120)}`
+    };
+  }
+
+  // Warm in-memory cache
+  try {
+    if (mediaBinaryCache.size >= MAX_MEDIA_CACHE_ENTRIES) {
+      const oldestKey = mediaBinaryCache.keys().next().value;
+      if (oldestKey) mediaBinaryCache.delete(oldestKey);
+    }
+    mediaBinaryCache.set(mediaId, {
+      mimeType,
+      buffer: Buffer.from(strippedBase64, "base64")
+    });
+  } catch {
+    // non-fatal cache warm failure
+  }
+
+  return {
+    success: true,
+    mediaId,
+    url: `/api/media/${mediaId}`
+  };
+}
+
+app.get("/api/media/:mediaId", async (req, res) => {
+  const mediaId = String(req.params.mediaId || "").trim();
+  if (!/^[a-zA-Z0-9_-]{6,100}$/.test(mediaId)) {
+    return res.status(400).send("Invalid media ID");
+  }
+
+  const cached = mediaBinaryCache.get(mediaId);
+  if (cached) {
+    res.setHeader("Content-Type", cached.mimeType);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    return res.send(cached.buffer);
+  }
+
+  try {
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/${encodeURIComponent(
+      FIRESTORE_DB_ID
+    )}/documents/media_uploads/${encodeURIComponent(mediaId)}`;
+
+    const resp = await fetch(docUrl, { method: "GET", headers: { Accept: "application/json" } });
+    if (!resp.ok) {
+      return res.status(404).send("Media not found");
+    }
+
+    const docJson: any = await resp.json();
+    const base64Str = docJson?.fields?.base64?.stringValue || "";
+    const mimeType = docJson?.fields?.mimeType?.stringValue || detectImageMimeFromBase64(base64Str);
+    if (!base64Str) {
+      return res.status(404).send("Media empty");
+    }
+
+    const buffer = Buffer.from(base64Str, "base64");
+    if (mediaBinaryCache.size >= MAX_MEDIA_CACHE_ENTRIES) {
+      const oldestKey = mediaBinaryCache.keys().next().value;
+      if (oldestKey) mediaBinaryCache.delete(oldestKey);
+    }
+    mediaBinaryCache.set(mediaId, { mimeType, buffer });
+
+    res.setHeader("Content-Type", mimeType);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    return res.send(buffer);
+  } catch (err: any) {
+    console.warn("[Media Fetch Error]:", err?.message || err);
+    return res.status(502).send("Failed to load media");
+  }
+});
+
+app.post("/api/upload-image", async (req, res) => {
+  const apiKey = (process.env.IMGBB_API_KEY || process.env.VITE_IMGBB_API_KEY || "").trim();
   const rawBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64.trim() : "";
   const cleanName = typeof req.body?.name === "string" ? req.body.name.trim() : "upload";
 
@@ -2921,40 +3063,83 @@ app.post("/api/upload-image", async (req, res) => {
     return res.status(400).json({ success: false, message: "Image payload (imageBase64) is required." });
   }
 
+  let detectedMime = "image/jpeg";
+  if (rawBase64.startsWith("data:")) {
+    const mimeMatch = rawBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/);
+    if (mimeMatch?.[1]) detectedMime = mimeMatch[1];
+  }
   const strippedBase64 = rawBase64.includes(",") ? rawBase64.split(",")[1] : rawBase64;
+  detectedMime = detectImageMimeFromBase64(strippedBase64, detectedMime);
+  const approxKb = Math.max(1, Math.round((strippedBase64.length * 3) / 4 / 1024));
 
+  let imgbbFailureReason = "";
+
+  // 1. Primary host: ImgBB
+  if (apiKey) {
+    try {
+      const body = new URLSearchParams();
+      body.append("image", strippedBase64);
+      if (cleanName) body.append("name", cleanName);
+
+      const upstream = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString()
+      });
+
+      const json: any = await upstream.json().catch(() => null);
+      if (upstream.ok && json?.success && json?.data?.url) {
+        return res.json({
+          success: true,
+          url: json.data.url,
+          displayUrl: json.data.display_url || json.data.url,
+          thumbUrl: json.data.thumb?.url,
+          deleteUrl: json.data.delete_url,
+          title: json.data.title || cleanName,
+          size: `${Math.max(1, Math.round(Number(json.data.size || 0) / 1024))} KB`,
+          provider: "imgbb"
+        });
+      }
+
+      imgbbFailureReason = json?.error?.message || `ImgBB HTTP ${upstream.status}`;
+      console.warn(`[Upload Proxy] ImgBB rejected upload (${imgbbFailureReason}); falling back to dedicated media store.`);
+    } catch (err: any) {
+      imgbbFailureReason = err?.message || "ImgBB network error";
+      console.warn(`[Upload Proxy] ImgBB network error (${imgbbFailureReason}); falling back to dedicated media store.`);
+    }
+  } else {
+    imgbbFailureReason = "IMGBB_API_KEY not configured";
+  }
+
+  // 2. Automatic permanent fallback: Store individual compressed image in its own Firestore media_uploads doc
+  // so teachers/{uid} only stores a tiny ~40-byte URL (/api/media/{id}) and NEVER exceeds Firestore's 1MB limit.
   try {
-    const body = new URLSearchParams();
-    body.append("image", strippedBase64);
-    if (cleanName) body.append("name", cleanName);
-
-    const upstream = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString()
-    });
-
-    const json: any = await upstream.json().catch(() => null);
-    if (upstream.ok && json?.success && json?.data?.url) {
+    const saved = await saveImageToFirestoreMedia(
+      strippedBase64,
+      detectedMime,
+      cleanName,
+      req.headers.authorization
+    );
+    if (saved.success && saved.url) {
       return res.json({
         success: true,
-        url: json.data.url,
-        displayUrl: json.data.display_url || json.data.url,
-        thumbUrl: json.data.thumb?.url,
-        deleteUrl: json.data.delete_url,
-        title: json.data.title || cleanName,
-        size: `${Math.max(1, Math.round(Number(json.data.size || 0) / 1024))} KB`
+        url: saved.url,
+        displayUrl: saved.url,
+        title: cleanName,
+        size: `${approxKb} KB`,
+        provider: "firestore_media",
+        imgbbNotice: imgbbFailureReason
       });
     }
 
-    return res.status(502).json({
+    return res.status(413).json({
       success: false,
-      message: json?.error?.message || `Upstream ImgBB upload failed (${upstream.status})`
+      message: saved.error || imgbbFailureReason || "Image upload failed."
     });
-  } catch (err: any) {
+  } catch (fallbackErr: any) {
     return res.status(502).json({
       success: false,
-      message: err?.message || "Failed to connect to ImgBB upload service."
+      message: fallbackErr?.message || imgbbFailureReason || "Image upload failed."
     });
   }
 });
