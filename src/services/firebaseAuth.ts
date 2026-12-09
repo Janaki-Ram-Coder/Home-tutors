@@ -993,7 +993,21 @@ export async function updateTeacherProfileInFirestore(uid: string, profileData: 
     sanitizedData.availableTimeSlots ||
     [];
 
-  const isAlreadyApproved = Boolean(sanitizedData.isApproved === true || sanitizedData.verified === true);
+  // Preserve existing approval flags from Firestore if tutor is already verified/approved
+  let existingTeacherData: any = null;
+  try {
+    const existingSnap = await getDoc(teacherRef);
+    if (existingSnap.exists()) {
+      existingTeacherData = existingSnap.data();
+    }
+  } catch {
+    // Non-fatal if teacher doc does not exist yet
+  }
+
+  const isAlreadyApproved = Boolean(
+    isApprovedDirectoryTutor(sanitizedData) ||
+    isApprovedDirectoryTutor(existingTeacherData)
+  );
   const now = new Date().toISOString();
 
   const completePayload = removeUndefinedFields({
@@ -1009,12 +1023,14 @@ export async function updateTeacherProfileInFirestore(uid: string, profileData: 
     assignedParentName: sanitizedData.assignedParentName || '',
     assignedParents: sanitizedData.assignedParents || [],
     assignedStudents: sanitizedData.assignedStudents || [],
-    status: sanitizedData.status || (isAlreadyApproved ? 'approved' : 'pending'),
+    status: isAlreadyApproved ? 'approved' : (sanitizedData.status || 'pending'),
     isApproved: isAlreadyApproved,
     verified: isAlreadyApproved,
-    kycStatus: sanitizedData.kycStatus || (isAlreadyApproved ? 'approved' : 'submitted'),
-    verificationStatus: sanitizedData.verificationStatus || (isAlreadyApproved ? 'Verified Genuine Tutor' : 'Pending Verification'),
-    submittedAt: sanitizedData.submittedAt || now,
+    kycStatus: isAlreadyApproved ? 'approved' : (sanitizedData.kycStatus || 'submitted'),
+    verificationStatus: isAlreadyApproved
+      ? 'Verified Genuine Tutor'
+      : (sanitizedData.verificationStatus || 'Pending Verification'),
+    submittedAt: sanitizedData.submittedAt || existingTeacherData?.submittedAt || now,
     updatedAt: now
   });
 
@@ -2678,14 +2694,33 @@ function mergeTeacherPayloads(existing: any, incoming: any, incomingIsAuthoritat
   return merged;
 }
 
+/**
+ * Single authoritative approval check shared by Admin Tutors Directory and public Find Tutors page.
+ * Guarantees that every approved tutor visible in Tutors Directory is also visible on Find Tutors.
+ */
+export function isApprovedDirectoryTutor(data: any): boolean {
+  if (!data) return false;
+  const isRejected = data.status === 'rejected' || data.kycStatus === 'rejected';
+  if (isRejected) return false;
+  return Boolean(
+    data.isApproved === true ||
+    data.status === 'approved' ||
+    data.kycStatus === 'approved' ||
+    data.kycStatus === 'verified' ||
+    data.verificationStatus === 'Verified Genuine Tutor' ||
+    (data.verified === true && data.status !== 'pending')
+  );
+}
+
 function parsePublicApprovedTutor(canonicalId: string, data: any): Tutor | null {
   if (isPrototypeOrInvalidTutor(canonicalId, data)) return null;
 
-  const isApproved = Boolean(
-    (data.verified === true && (data.isApproved === true || data.status === 'approved')) ||
-    (data.isApproved === true && data.status === 'approved')
-  );
-  if (!isApproved || data.status === 'rejected' || data.verified === false) {
+  const isRejected = data.status === 'rejected' || data.kycStatus === 'rejected';
+  const isApproved =
+    !isRejected &&
+    (isApprovedDirectoryTutor(data) ||
+      isTeacherApprovedInRegistry(canonicalId, data.uid, data.email, data.phone));
+  if (!isApproved) {
     return null;
   }
 
@@ -2878,15 +2913,10 @@ export function subscribeToAllTeachersForAdmin(onTeachersUpdate: (teachers: Tuto
   const parseFirestoreTeacher = (docId: string, data: any): Tutor => {
     const canonicalId = canonicalTeacherUid(docId);
     const isRejected = data.status === 'rejected' || data.kycStatus === 'rejected';
-    const isApproved = !isRejected && Boolean(
-      (data.verified === true && (data.isApproved === true || data.status === 'approved')) ||
-      data.kycStatus === 'approved' ||
-      data.kycStatus === 'verified' ||
-      data.status === 'approved' ||
-      data.isApproved === true ||
-      data.verificationStatus === 'Verified Genuine Tutor' ||
-      isTeacherApprovedInRegistry(canonicalId, data.uid, data.email, data.phone)
-    );
+    const isApproved =
+      !isRejected &&
+      (isApprovedDirectoryTutor(data) ||
+        isTeacherApprovedInRegistry(canonicalId, data.uid, data.email, data.phone));
     const hasUploadedDetails = Boolean(
       data.profileCompleted === true ||
       data.educationDetails?.tenth?.marksheetUrl ||
@@ -3827,14 +3857,17 @@ export async function adminToggleTutorVisibility(
       verified,
       isApproved: verified,
       status,
+      kycStatus: verified ? 'approved' : 'submitted',
       verificationStatus: verified ? 'Verified Genuine Tutor' : 'Pending Verification',
       approvedAt: verified ? new Date().toISOString() : null,
       updatedAt: new Date().toISOString()
     };
     if (verified) {
-      updates.kycStatus = 'approved';
       markTeacherApprovedInRegistry(tutorId);
       markTeacherApprovedInRegistry(tutorId.replace(/^fb_teacher_/, ''));
+    } else {
+      unmarkTeacherApprovedInRegistry(tutorId);
+      unmarkTeacherApprovedInRegistry(tutorId.replace(/^fb_teacher_/, ''));
     }
     await setDoc(tutorRef, updates, { merge: true }).catch((err) => console.warn('Firestore tutor visibility update notice:', err));
 

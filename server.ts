@@ -161,15 +161,17 @@ function normalizeServerTutorRecord(rawDoc: any): Tutor | null {
   const rawName = String(rawDoc.fullName || rawDoc.name || "").trim();
   if (!canonicalId || !rawName) return null;
 
-  const isApproved = Boolean(
-    (rawDoc.verified === true && (rawDoc.isApproved === true || rawDoc.status === "approved")) ||
-      rawDoc.kycStatus === "approved" ||
-      rawDoc.kycStatus === "verified" ||
-      rawDoc.status === "approved" ||
+  const isRejected = rawDoc.status === "rejected" || rawDoc.kycStatus === "rejected";
+  const isApproved =
+    !isRejected &&
+    Boolean(
       rawDoc.isApproved === true ||
-      rawDoc.verificationStatus === "Verified Genuine Tutor"
-  );
-  const isRejected = rawDoc.status === "rejected";
+        rawDoc.status === "approved" ||
+        rawDoc.kycStatus === "approved" ||
+        rawDoc.kycStatus === "verified" ||
+        rawDoc.verificationStatus === "Verified Genuine Tutor" ||
+        (rawDoc.verified === true && rawDoc.status !== "pending")
+    );
   const status: "approved" | "pending" | "rejected" = isRejected
     ? "rejected"
     : isApproved
@@ -213,8 +215,8 @@ function normalizeServerTutorRecord(rawDoc: any): Tutor | null {
     longitude: typeof rawDoc.longitude === "number" && !isNaN(rawDoc.longitude) ? rawDoc.longitude : 83.415,
     gender: rawDoc.gender === "male" ? "male" : "female",
     teacherType: rawDoc.teacherType === "both" ? "both" : "home",
-    verified: isApproved && rawDoc.verified !== false,
-    isApproved: isApproved && !isRejected,
+    verified: isApproved,
+    isApproved: isApproved,
     status,
     profileCompleted: Boolean(
       rawDoc.profileCompleted === true ||
@@ -835,7 +837,7 @@ app.get("/api/teachers", async (req, res) => {
   // Strictly filter to genuine approved tutors only
   let filtered = currentTeachers.filter((t) => {
     if (isFakeTeacherRecord(t)) return false;
-    return (t.isApproved === true || t.status === "approved") && t.verified === true && t.status !== "rejected";
+    return (t.isApproved === true || t.status === "approved") && t.status !== "rejected";
   });
 
   if (subject && typeof subject === "string" && subject !== "All Subjects") {
@@ -1125,7 +1127,7 @@ app.get("/api/teachers/nearby", async (req, res) => {
   const currentTeachers = await getMergedLiveTeachersServer();
   const approvedTeachers = currentTeachers.filter((t) => {
     if (isFakeTeacherRecord(t)) return false;
-    return (t.isApproved === true || t.status === "approved") && t.verified === true && t.status !== "rejected";
+    return (t.isApproved === true || t.status === "approved") && t.status !== "rejected";
   });
 
   // Calculate Haversine distance for approved teachers

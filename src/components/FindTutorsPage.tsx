@@ -33,6 +33,7 @@ import {
 import {
   subscribeToRealtimeTeachers,
   subscribeToRealtimeBookings,
+  isApprovedDirectoryTutor,
   loginWithGoogle,
   formatFirebaseError,
   AppUserProfile
@@ -314,12 +315,7 @@ export const FindTutorsPage: React.FC<FindTutorsPageProps> = ({
             ) {
               return false;
             }
-            return (
-              ((t.verified === true && (t.isApproved === true || t.status === 'approved')) ||
-                (t.isApproved === true && t.status === 'approved')) &&
-              t.verified !== false &&
-              t.status !== 'rejected'
-            );
+            return isApprovedDirectoryTutor(t);
           });
           setBackendNearbyTeachers(approved);
           if (approved.length > 0) {
@@ -561,10 +557,7 @@ export const FindTutorsPage: React.FC<FindTutorsPageProps> = ({
       ) {
         return false;
       }
-      const isAccepted =
-        (t.verified === true && (t.isApproved === true || t.status === 'approved')) ||
-        (t.isApproved === true && t.status === 'approved');
-      return isAccepted && t.verified !== false && t.status !== 'rejected';
+      return isApprovedDirectoryTutor(t);
     });
 
     return approvedTutors.map((tutor) => {
