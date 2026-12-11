@@ -3059,7 +3059,8 @@ app.get("/api/media/:mediaId", async (req, res) => {
 app.post("/api/upload-image", async (req, res) => {
   const apiKey = (process.env.IMGBB_API_KEY || process.env.VITE_IMGBB_API_KEY || "").trim();
   const rawBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64.trim() : "";
-  const cleanName = typeof req.body?.name === "string" ? req.body.name.trim() : "upload";
+  const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "upload";
+  const cleanName = rawName.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").slice(0, 60) || "upload";
 
   if (!rawBase64) {
     return res.status(400).json({ success: false, message: "Image payload (imageBase64) is required." });
