@@ -3057,7 +3057,11 @@ app.get("/api/media/:mediaId", async (req, res) => {
 });
 
 app.post("/api/upload-image", async (req, res) => {
-  const apiKey = (process.env.IMGBB_API_KEY || process.env.VITE_IMGBB_API_KEY || "").trim();
+  const apiKey = (
+    process.env.IMGBB_API_KEY ||
+    process.env.VITE_IMGBB_API_KEY ||
+    "d4024707630f570bdbc685d55813ecd8"
+  ).trim();
   const rawBase64 = typeof req.body?.imageBase64 === "string" ? req.body.imageBase64.trim() : "";
   const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "upload";
   const cleanName = rawName.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").slice(0, 60) || "upload";

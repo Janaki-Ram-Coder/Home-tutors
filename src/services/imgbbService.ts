@@ -3,10 +3,15 @@ import { getFirebaseAuthHeaders } from '../lib/firebase';
 
 /**
  * ImgBB Image Upload Service
- * 1. Primary path: Server-side proxy POST /api/upload-image (reads IMGBB_API_KEY on server + media fallback).
- * 2. Automatic fallback: When deployed on static-only hosting where /api/upload-image returns HTTP 404/405
- *    or is unreachable, seamlessly uploads directly to ImgBB using import.meta.env.VITE_IMGBB_API_KEY.
+ * 1. Primary path: Direct browser-to-ImgBB FormData upload using the scoped public upload key
+ *    (avoids static-host HTTP 404 on /api/upload-image AND avoids cloud datacenter IP blocks on ImgBB).
+ * 2. Automatic fallback: Server-side proxy POST /api/upload-image (with dedicated Firestore media store backup)
+ *    if direct browser access to api.imgbb.com is blocked by a local firewall.
  */
+
+const IMGBB_UPLOAD_API_KEY = (
+  import.meta.env.VITE_IMGBB_API_KEY || 'd4024707630f570bdbc685d55813ecd8'
+).trim();
 
 export interface ImgBBUploadResult {
   success: boolean;
@@ -99,82 +104,85 @@ async function compressDataUrlToLimit(dataUrl: string, maxWidth = 1280, maxBase6
 }
 
 /**
- * Direct browser-to-ImgBB fallback used ONLY when the backend /api/upload-image proxy
- * is unavailable (e.g., static-only hosting returning HTTP 404/405).
+ * Direct browser-to-ImgBB upload via FormData (works cleanly on both static and full-stack deployments
+ * without hitting /api/upload-image 404 or shared cloud datacenter IP blocks).
  */
 async function uploadDirectlyToImgBB(
   strippedBase64: string,
   cleanName: string,
   sizeLabel: string
-): Promise<ImgBBUploadResult | null> {
-  const clientKey = String((import.meta as any)?.env?.VITE_IMGBB_API_KEY || '').trim();
-  if (!clientKey) {
-    return null;
+): Promise<ImgBBUploadResult> {
+  if (!IMGBB_UPLOAD_API_KEY) {
+    return {
+      success: false,
+      url: '',
+      displayUrl: '',
+      title: cleanName,
+      size: sizeLabel,
+      error: 'ImgBB API key is not configured.'
+    };
   }
 
-  try {
-    const formData = new FormData();
-    formData.append('image', strippedBase64);
-    formData.append('name', cleanName);
+  let lastError = 'ImgBB upload failed';
 
-    const directResp = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(clientKey)}`, {
-      method: 'POST',
-      body: formData
-    });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const formData = new FormData();
+      formData.append('image', strippedBase64);
+      formData.append('name', cleanName);
 
-    const directJson = await directResp.json().catch(() => null);
-    if (directResp.ok && directJson?.success && directJson?.data?.url) {
-      return {
-        success: true,
-        url: directJson.data.url,
-        displayUrl: directJson.data.display_url || directJson.data.url,
-        thumbUrl: directJson.data.thumb?.url,
-        deleteUrl: directJson.data.delete_url,
-        title: directJson.data.title || cleanName,
-        size: directJson.data.size
-          ? `${Math.max(1, Math.round(Number(directJson.data.size) / 1024))} KB`
-          : sizeLabel,
-        provider: 'imgbb_direct'
-      };
+      const directResp = await fetch(
+        `https://api.imgbb.com/1/upload?key=${encodeURIComponent(IMGBB_UPLOAD_API_KEY)}`,
+        {
+          method: 'POST',
+          body: formData
+        }
+      );
+
+      const directJson = await directResp.json().catch(() => null);
+      if (directResp.ok && directJson?.success && directJson?.data?.url) {
+        return {
+          success: true,
+          url: directJson.data.url,
+          displayUrl: directJson.data.display_url || directJson.data.url,
+          thumbUrl: directJson.data.thumb?.url,
+          deleteUrl: directJson.data.delete_url,
+          title: directJson.data.title || cleanName,
+          size: directJson.data.size
+            ? `${Math.max(1, Math.round(Number(directJson.data.size) / 1024))} KB`
+            : sizeLabel,
+          provider: 'imgbb'
+        };
+      }
+
+      lastError = directJson?.error?.message || `ImgBB upload failed (HTTP ${directResp.status})`;
+      // Do not retry on definitive 4xx client errors
+      if (directResp.status >= 400 && directResp.status < 500) {
+        break;
+      }
+    } catch (err: any) {
+      lastError = err?.message || 'Network error contacting ImgBB';
     }
-
-    return {
-      success: false,
-      url: '',
-      displayUrl: '',
-      title: cleanName,
-      size: sizeLabel,
-      error: directJson?.error?.message || `ImgBB upload failed (HTTP ${directResp.status})`
-    };
-  } catch (err: any) {
-    return {
-      success: false,
-      url: '',
-      displayUrl: '',
-      title: cleanName,
-      size: sizeLabel,
-      error: err?.message || 'Network error contacting ImgBB'
-    };
   }
+
+  return {
+    success: false,
+    url: '',
+    displayUrl: '',
+    title: cleanName,
+    size: sizeLabel,
+    error: lastError
+  };
 }
 
 /**
- * Shared resilient uploader:
- * 1. Tries server-side proxy POST /api/upload-image (keeps IMGBB_API_KEY server-side).
- * 2. If the proxy returns HTTP 404/405 (static hosting), fails, or had to downgrade because
- *    ImgBB blocked a shared cloud datacenter IP, seamlessly uploads to ImgBB from the user's
- *    browser IP using VITE_IMGBB_API_KEY to obtain a permanent https://i.ibb.co/... URL.
- * 3. If direct ImgBB is also unreachable, preserves the server's dedicated media fallback URL.
+ * Fallback upload via backend Express proxy /api/upload-image (used only if direct ImgBB is blocked).
  */
-async function uploadPayloadWithFallback(
+async function uploadViaServerProxy(
   payloadDataUrl: string,
   cleanName: string,
   sizeLabel: string
 ): Promise<ImgBBUploadResult> {
-  const strippedBase64 = payloadDataUrl.includes(',') ? payloadDataUrl.split(',')[1] : payloadDataUrl;
-  let proxyError = '';
-  let mediaFallbackResult: ImgBBUploadResult | null = null;
-
   try {
     const headers = await getFirebaseAuthHeaders({ 'Content-Type': 'application/json' });
     const response = await fetch('/api/upload-image', {
@@ -188,7 +196,7 @@ async function uploadPayloadWithFallback(
 
     const json = await response.json().catch(() => null);
     if (response.ok && json?.success && json?.url) {
-      const result: ImgBBUploadResult = {
+      return {
         success: true,
         url: json.url,
         displayUrl: json.displayUrl || json.url,
@@ -198,31 +206,49 @@ async function uploadPayloadWithFallback(
         size: json.size || sizeLabel,
         provider: json.provider || 'imgbb'
       };
-
-      // Primary ImgBB upload succeeded cleanly on the server
-      if (result.provider === 'imgbb') {
-        return result;
-      }
-
-      // Server had to fall back to firestore_media (e.g., ImgBB blocked cloud IP):
-      // keep it as backup and try direct browser-IP ImgBB upload for a permanent i.ibb.co URL
-      mediaFallbackResult = result;
-    } else {
-      proxyError = json?.message || json?.error || `Image upload failed (HTTP ${response.status})`;
     }
-  } catch (err: any) {
-    proxyError = err?.message || 'Upload server unreachable';
-  }
 
-  // Try direct browser-to-ImgBB upload (resolves HTTP 404 on static hosting and cloud IP blocks)
+    return {
+      success: false,
+      url: '',
+      displayUrl: '',
+      title: cleanName,
+      size: sizeLabel,
+      error: json?.message || json?.error || `Upload fallback failed (HTTP ${response.status})`
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      url: '',
+      displayUrl: '',
+      title: cleanName,
+      size: sizeLabel,
+      error: err?.message || 'Upload server unreachable'
+    };
+  }
+}
+
+/**
+ * Shared resilient uploader:
+ * 1. Uploads directly from the browser to ImgBB using FormData (fast, works on static hosts like
+ *    kumariinstitute.in with zero HTTP 404, and uses the user's own IP instead of a blocked cloud IP).
+ * 2. If direct ImgBB is unreachable on the user's network, falls back to /api/upload-image.
+ */
+async function uploadPayloadWithFallback(
+  payloadDataUrl: string,
+  cleanName: string,
+  sizeLabel: string
+): Promise<ImgBBUploadResult> {
+  const strippedBase64 = payloadDataUrl.includes(',') ? payloadDataUrl.split(',')[1] : payloadDataUrl;
+
   const directResult = await uploadDirectlyToImgBB(strippedBase64, cleanName, sizeLabel);
-  if (directResult?.success) {
+  if (directResult.success && directResult.url) {
     return directResult;
   }
 
-  // If server's dedicated media fallback already succeeded, return it seamlessly
-  if (mediaFallbackResult) {
-    return mediaFallbackResult;
+  const proxyResult = await uploadViaServerProxy(payloadDataUrl, cleanName, sizeLabel);
+  if (proxyResult.success && proxyResult.url) {
+    return proxyResult;
   }
 
   return {
@@ -231,13 +257,12 @@ async function uploadPayloadWithFallback(
     displayUrl: '',
     title: cleanName,
     size: sizeLabel,
-    error: directResult?.error || proxyError || 'Image upload failed'
+    error: directResult.error || proxyResult.error || 'Image upload failed'
   };
 }
 
 /**
- * Upload an inline data:image/... URL via /api/upload-image (with automatic ImgBB fallback)
- * to obtain a short hosted URL.
+ * Upload an inline data:image/... URL to ImgBB (with server proxy fallback) to obtain a short hosted URL.
  */
 export async function uploadDataUrlToImgBB(
   dataUrl: string,
@@ -262,8 +287,8 @@ export async function uploadDataUrlToImgBB(
 }
 
 /**
- * Upload an image File via backend /api/upload-image proxy (with automatic direct ImgBB fallback)
- * and return short hosted URL metadata. Compresses oversized mobile camera photos cleanly before upload.
+ * Upload an image File directly to ImgBB (with automatic compression & server proxy fallback)
+ * and return short hosted URL metadata.
  */
 export async function uploadImageToImgBB(
   file: File,
